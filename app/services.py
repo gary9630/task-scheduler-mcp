@@ -333,7 +333,11 @@ class DependencyService:
                 dependencies.append(dependency)
                 inserted_dependencies.append(dependency)
             if inserted_dependencies and child.status not in TERMINAL_JOB_STATUSES:
-                if await self._all_parent_dependencies_satisfied(child.id, conn=conn):
+                all_dependencies_satisfied = await self._all_parent_dependencies_satisfied(
+                    child.id,
+                    conn=conn,
+                )
+                if all_dependencies_satisfied:
                     updated = await self.dependency_repo.unblock_child_if_blocked(child.id, conn=conn)
                     if updated is not None:
                         events.append(
@@ -344,6 +348,10 @@ class DependencyService:
                             )
                         )
                 else:
+                    if child.status == JobStatus.RUNNING:
+                        raise ValidationError(
+                            "cannot add unsatisfied dependency to a running job"
+                        )
                     updated = await self.dependency_repo.block_child_if_non_terminal(
                         child.id,
                         conn=conn,

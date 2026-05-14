@@ -67,20 +67,37 @@ async def test_concurrent_reverse_dependencies_do_not_create_cycle(job_repo, dep
 
 
 @pytest.mark.asyncio
-async def test_create_dependency_does_not_block_running_child(job_repo, dependency_service):
+async def test_create_dependency_rejects_unsatisfied_running_child(job_repo, dependency_service):
     parent = await job_repo.create_job("parent", DUE_AT)
     child = await job_repo.create_job("child", DUE_AT)
     await job_repo.claim_due_jobs(DUE_AT)
     running_child = await job_repo.start_job(child.id, worker_id="worker-1", lease_seconds=30)
 
-    dependency = await dependency_service.create_dependency(parent.id, child.id)
-    refreshed_child = await job_repo.get_job(child.id)
+    with pytest.raises(ValidationError, match="running job"):
+        await dependency_service.create_dependency(parent.id, child.id)
 
-    assert dependency.child_job_id == child.id
+    refreshed_child = await job_repo.get_job(child.id)
+    dependencies = await dependency_service.list_dependencies(child.id)
+
+    assert dependencies == []
     assert refreshed_child.status == JobStatus.RUNNING
     assert refreshed_child.locked_by == running_child.locked_by
     assert refreshed_child.lease_expires_at == running_child.lease_expires_at
     assert refreshed_child.started_at == running_child.started_at
+
+
+@pytest.mark.asyncio
+async def test_create_dependency_blocks_queued_child(job_repo, dependency_service):
+    parent = await job_repo.create_job("parent", DUE_AT)
+    child = await job_repo.create_job("child", DUE_AT)
+    await job_repo.claim_due_jobs(DUE_AT)
+
+    dependency = await dependency_service.create_dependency(parent.id, child.id)
+    refreshed_child = await job_repo.get_job(child.id)
+
+    assert dependency.child_job_id == child.id
+    assert refreshed_child.status == JobStatus.BLOCKED
+    assert refreshed_child.enqueued_at is None
 
 
 @pytest.mark.asyncio
@@ -236,7 +253,7 @@ async def test_start_job_refuses_queued_child_with_unsatisfied_dependency(
     started = await job_repo.start_job(child.id, worker_id="worker-1", lease_seconds=30)
 
     assert started is None
-    assert (await job_repo.get_job(child.id)).status == JobStatus.QUEUED
+    assert (await job_repo.get_job(child.id)).status == JobStatus.BLOCKED
 
 
 @pytest.mark.asyncio

@@ -826,7 +826,7 @@ class DependencyRepository:
                 started_at = NULL,
                 updated_at = $2
             WHERE id = $1
-              AND status IN ('pending', 'blocked')
+              AND status IN ('pending', 'blocked', 'queued')
             RETURNING *;
             """,
             child_job_id,
