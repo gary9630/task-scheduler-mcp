@@ -25,46 +25,146 @@ test runs or by later test/bootstrap work.
 Set `SCHEDULER_DATABASE_URL` before starting the MCP server:
 
 ```bash
+export SCHEDULER_DATABASE_URL=postgresql://scheduler:scheduler@localhost:54329/scheduler
 python -m app.mcp_server
 ```
 
 The server uses stdio transport, so it should appear to wait for input.
 Logs must go to stderr because stdout is reserved for MCP JSON-RPC.
 
+For a bounded local smoke check against the test database:
+
+```bash
+SCHEDULER_DATABASE_URL=postgresql://scheduler:scheduler@127.0.0.1:54329/scheduler_test python -m app.mcp_server
+```
+
+Stop the smoke server with `Ctrl-C` after it starts cleanly.
+
 ## MCP Inspector
 
 ```bash
-npx @modelcontextprotocol/inspector python -m app.mcp_server
+SCHEDULER_DATABASE_URL=postgresql://scheduler:scheduler@127.0.0.1:54329/scheduler_test \
+  npx @modelcontextprotocol/inspector python -m app.mcp_server
 ```
 
 `SCHEDULER_DATABASE_URL` must be set in the environment used by the Inspector.
 Server logs are written to stderr so stdout remains reserved for MCP protocol
 messages.
 
-Verify that the tool list includes:
+Manual Inspector verification flow:
 
-- `task.create`
-- `task.list`
-- `task.status`
-- `task.cancel`
-- `task.recurring.create`
-- `task.recurring.pause`
-- `task.recurring.resume`
-- `task.recurring.cancel`
-- `task.dependency.create`
-- `task.dependency.list`
+1. Connect.
+2. Verify that all 10 tools are visible:
+   - `task.create`
+   - `task.list`
+   - `task.status`
+   - `task.cancel`
+   - `task.recurring.create`
+   - `task.recurring.pause`
+   - `task.recurring.resume`
+   - `task.recurring.cancel`
+   - `task.dependency.create`
+   - `task.dependency.list`
+3. Call `task.create` with:
+   ```json
+   {
+     "description": "Summarize tech news",
+     "scheduled_at": "2025-01-01T00:00:00"
+   }
+   ```
+4. Wait up to 10 seconds.
+5. Call `task.status` with the returned `job_id` and verify `status` is `completed`.
+6. Call `task.recurring.create` with:
+   ```json
+   {
+     "description": "Recurring digest",
+     "schedule_type": "cron",
+     "schedule_expr": "*/5 * * * *",
+     "timezone": "Asia/Taipei"
+   }
+   ```
+7. Pause, resume, and cancel that recurring series with `task.recurring.pause`,
+   `task.recurring.resume`, and `task.recurring.cancel`.
+8. Create parent and child future jobs with `task.create`, call
+   `task.dependency.create`, and verify the child is blocked until the parent
+   completes.
+9. Read `task://jobs/{job_id}` and `task://jobs/{job_id}/events`.
+10. Render the `daily_review` and `plan_task` prompts.
+
+Resource templates:
+
+- `task://jobs/{job_id}`
+- `task://jobs/{job_id}/events`
+- `task://recurring/{recurring_job_id}`
+- `task://recurring/{recurring_job_id}/occurrences`
+
+Prompts:
+
+- `daily_review`
+- `plan_task`
+
+## Claude Desktop
+
+Use absolute paths for `command` and `cwd`. For this checkout:
+
+```json
+{
+  "mcpServers": {
+    "task-scheduler": {
+      "command": "/Users/Paichenhung/Desktop/Github-gary9630/task-scheduler-mcp/.worktrees/task-scheduler-mcp-impl/.venv/bin/python",
+      "args": ["-m", "app.mcp_server"],
+      "cwd": "/Users/Paichenhung/Desktop/Github-gary9630/task-scheduler-mcp/.worktrees/task-scheduler-mcp-impl",
+      "env": {
+        "SCHEDULER_DATABASE_URL": "postgresql://scheduler:scheduler@localhost:54329/scheduler"
+      }
+    }
+  }
+}
+```
+
+Adjust the two absolute paths if your checkout is elsewhere.
+
+## Claude Code
+
+Register the stdio server with an absolute Python path:
+
+```bash
+claude mcp add task-scheduler /Users/Paichenhung/Desktop/Github-gary9630/task-scheduler-mcp/.worktrees/task-scheduler-mcp-impl/.venv/bin/python -m app.mcp_server
+```
+
+Run Claude Code from the project directory, or configure the server cwd to the
+checkout path. The server process still needs:
+
+```bash
+export SCHEDULER_DATABASE_URL=postgresql://scheduler:scheduler@localhost:54329/scheduler
+```
+
+## Codex and Other Stdio Clients
+
+Use the same stdio command and environment:
+
+```bash
+cd /Users/Paichenhung/Desktop/Github-gary9630/task-scheduler-mcp/.worktrees/task-scheduler-mcp-impl
+SCHEDULER_DATABASE_URL=postgresql://scheduler:scheduler@localhost:54329/scheduler \
+  /Users/Paichenhung/Desktop/Github-gary9630/task-scheduler-mcp/.worktrees/task-scheduler-mcp-impl/.venv/bin/python -m app.mcp_server
+```
 
 ## Test
 
-At the Task 1 bootstrap stage, only the package import baseline is available:
+Run the full project checks:
 
 ```bash
-python -m compileall app
+python -m compileall app tests
+TEST_DATABASE_URL=postgresql://scheduler:scheduler@127.0.0.1:54329/scheduler_test pytest -q
 ```
 
-After the test suite is added, run the full project checks:
+Expected result: both commands exit successfully and all tests pass. If pytest
+cannot connect to PostgreSQL, verify that the test database is listening on
+`127.0.0.1:54329` and that the `scheduler_test` database exists.
+
+For normal local development, the equivalent environment exports are:
 
 ```bash
-pytest -q
-python -m compileall app tests
+export SCHEDULER_DATABASE_URL=postgresql://scheduler:scheduler@localhost:54329/scheduler
+export TEST_DATABASE_URL=postgresql://scheduler:scheduler@localhost:54329/scheduler_test
 ```
