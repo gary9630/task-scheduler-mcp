@@ -131,6 +131,7 @@ class RecurringService:
                     occurrence = await self.job_repo.create_job(
                         recurring.description,
                         recurring.next_run_at,
+                        idempotency_key=self._occurrence_idempotency_key(recurring),
                         recurring_job_id=recurring.id,
                         conn=conn,
                     )
@@ -181,6 +182,12 @@ class RecurringService:
             timezone_info,
             base,
         )
+
+    @staticmethod
+    def _occurrence_idempotency_key(recurring: RecurringJob) -> str:
+        scheduled_at = RecurringService._to_utc(recurring.next_run_at).replace(microsecond=0)
+        timestamp = scheduled_at.isoformat().replace("+00:00", "Z")
+        return f"recurring:{recurring.id}:{timestamp}"
 
     def _next_run_at(
         self,

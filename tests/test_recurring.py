@@ -184,6 +184,29 @@ async def test_materialize_due_recurring_job_creates_occurrence(recurring_servic
 
 
 @pytest.mark.asyncio
+async def test_materialize_due_is_idempotent_for_same_occurrence(recurring_service):
+    recurring = await recurring_service.create_recurring(
+        "send digest",
+        ScheduleType.CRON,
+        "*/5 * * * *",
+        "UTC",
+        NOW,
+        overlap_policy="allow",
+    )
+
+    first = await recurring_service.materialize_due(FIVE_AFTER)
+    await recurring_service.recurring_repo.advance_next_run(recurring.id, FIVE_AFTER)
+    second = await recurring_service.materialize_due(FIVE_AFTER)
+    listed = await recurring_service.recurring_repo.list_occurrences(recurring.id)
+
+    assert len(first) == 1
+    assert len(second) == 1
+    assert first[0].id == second[0].id
+    assert first[0].idempotency_key == "recurring:1:2025-01-01T00:05:00Z"
+    assert listed == first
+
+
+@pytest.mark.asyncio
 async def test_skip_misfire_advances_without_creating_missed_occurrence(recurring_service):
     start = parse_datetime_to_utc("2024-12-31T23:58:00Z")
     recurring = await recurring_service.create_recurring(
