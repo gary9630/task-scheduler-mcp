@@ -22,8 +22,7 @@ test runs or by later test/bootstrap work.
 
 ## Run
 
-The MCP server module is added in a later implementation task. Once
-`app.mcp_server` exists, run:
+Set `SCHEDULER_DATABASE_URL` before starting the MCP server:
 
 ```bash
 python -m app.mcp_server
@@ -31,6 +30,29 @@ python -m app.mcp_server
 
 The server uses stdio transport, so it should appear to wait for input.
 Logs must go to stderr because stdout is reserved for MCP JSON-RPC.
+
+## MCP Inspector
+
+```bash
+npx @modelcontextprotocol/inspector python -m app.mcp_server
+```
+
+`SCHEDULER_DATABASE_URL` must be set in the environment used by the Inspector.
+Server logs are written to stderr so stdout remains reserved for MCP protocol
+messages.
+
+Verify that the tool list includes:
+
+- `task.create`
+- `task.list`
+- `task.status`
+- `task.cancel`
+- `task.recurring.create`
+- `task.recurring.pause`
+- `task.recurring.resume`
+- `task.recurring.cancel`
+- `task.dependency.create`
+- `task.dependency.list`
 
 ## Test
 

@@ -11,6 +11,12 @@ SCHEDULED_AT = "2025-01-01T00:00:00Z"
 DUE_AT = parse_datetime_to_utc(SCHEDULED_AT)
 
 
+def test_mcp_server_module_imports():
+    import app.mcp_server
+
+    assert app.mcp_server.mcp is not None
+
+
 @pytest.mark.asyncio
 async def test_task_create_status_list_cancel_contract(app_services):
     created = await dispatch_tool(
