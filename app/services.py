@@ -110,6 +110,9 @@ class TaskService:
     async def get_task(self, job_id: int) -> Job:
         return await self._get_existing_job(job_id)
 
+    async def get_job(self, job_id: int) -> Job:
+        return await self.get_task(job_id)
+
     async def cancel_task(self, job_id: int, reason: str | None = None) -> Job:
         job, changed = await self.job_repo.cancel_job_with_change(job_id, reason=reason)
         if changed:
@@ -125,6 +128,37 @@ class TaskService:
             )
         return job
 
+    async def claim_due_jobs(self, now, limit=100) -> list[Job]:
+        limit = self._validate_limit(limit)
+        jobs = await self.job_repo.claim_due_jobs(now, limit=limit)
+        for job in jobs:
+            await self._append_event(
+                "task.queued",
+                {
+                    "job_id": job.id,
+                    "status": job.status.value,
+                    "enqueued_at": format_utc(job.enqueued_at) if job.enqueued_at else None,
+                },
+                job_id=job.id,
+            )
+        return jobs
+
+    async def start_job(self, job_id: int, worker_id: str, lease_seconds: int) -> Job | None:
+        job = await self.job_repo.start_job(job_id, worker_id, lease_seconds)
+        if job is not None:
+            await self._append_event(
+                "task.started",
+                {
+                    "job_id": job.id,
+                    "worker_id": job.locked_by,
+                    "lease_expires_at": (
+                        format_utc(job.lease_expires_at) if job.lease_expires_at else None
+                    ),
+                },
+                job_id=job.id,
+            )
+        return job
+
     async def complete_task(self, job_id: int, result: str) -> Job:
         job, changed = await self.job_repo.complete_job_with_change(job_id, result)
         if changed and job.status == JobStatus.COMPLETED:
@@ -136,6 +170,9 @@ class TaskService:
             if self.dependency_service is not None:
                 await self.dependency_service.unblock_satisfied_children(job.id)
         return job
+
+    async def complete_job(self, job_id: int, result: str) -> Job:
+        return await self.complete_task(job_id, result)
 
     async def fail_or_retry_task(self, job_id: int, error: str) -> Job:
         job, changed = await self.job_repo.fail_or_retry_job_with_change(job_id, error)
@@ -155,6 +192,21 @@ class TaskService:
                 {"job_id": job.id, "attempts": job.attempts, "error": job.error},
                 job_id=job.id,
             )
+        return job
+
+    async def fail_or_retry_job(self, job_id: int, error: str) -> Job:
+        return await self.fail_or_retry_task(job_id, error)
+
+    async def cancel_running_job(self, job_id: int, result: str) -> Job:
+        job, changed = await self.job_repo.cancel_running_job_with_change(job_id, result)
+        if changed and job.status == JobStatus.CANCELLED:
+            await self._append_event(
+                "task.cancelled",
+                {"job_id": job.id, "status": job.status.value, "result": job.result},
+                job_id=job.id,
+            )
+            if self.dependency_service is not None:
+                await self.dependency_service.unblock_satisfied_children(job.id)
         return job
 
     async def _get_existing_job(self, job_id: int) -> Job:

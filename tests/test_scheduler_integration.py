@@ -1,0 +1,177 @@
+import asyncio
+from datetime import timedelta
+
+import pytest
+
+from app.executor import DemoExecutor
+from app.models import JobStatus, ScheduleType
+from app.queueing import create_job_queue
+from app.time_utils import utcnow
+from app.watcher import watcher_loop
+from app.worker import worker_loop
+
+
+WATCH_INTERVAL = 0.05
+EXECUTION_DELAY = 0.05
+LEASE_SECONDS = 5
+TIMEOUT = 5
+
+
+async def _run_scheduler(services):
+    queue = create_job_queue()
+    stop_event = asyncio.Event()
+    executor = DemoExecutor(EXECUTION_DELAY)
+    tasks = [
+        asyncio.create_task(
+            watcher_loop(
+                services,
+                queue,
+                interval_seconds=WATCH_INTERVAL,
+                batch_size=10,
+                stop_event=stop_event,
+            )
+        ),
+        asyncio.create_task(
+            worker_loop(
+                "test-worker-1",
+                services,
+                queue,
+                executor,
+                lease_seconds=LEASE_SECONDS,
+                stop_event=stop_event,
+            )
+        ),
+    ]
+    return stop_event, tasks
+
+
+async def _stop_scheduler(stop_event, tasks):
+    stop_event.set()
+    try:
+        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=1)
+    except asyncio.TimeoutError:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _wait_for_job_status(services, job_id: int, status: JobStatus):
+    deadline = asyncio.get_running_loop().time() + TIMEOUT
+    last_job = None
+    while asyncio.get_running_loop().time() < deadline:
+        last_job = await services.tasks.get_task(job_id)
+        if last_job.status == status:
+            return last_job
+        await asyncio.sleep(WATCH_INTERVAL)
+    raise AssertionError(f"job {job_id} did not reach {status}; last={last_job}")
+
+
+async def _wait_for_recurring_occurrence_status(services, recurring_job_id: int, status: JobStatus):
+    deadline = asyncio.get_running_loop().time() + TIMEOUT
+    last_occurrences = []
+    while asyncio.get_running_loop().time() < deadline:
+        last_occurrences = await services.recurring.recurring_repo.list_occurrences(recurring_job_id)
+        for occurrence in last_occurrences:
+            if occurrence.status == status:
+                return occurrence
+        await asyncio.sleep(WATCH_INTERVAL)
+    raise AssertionError(
+        f"recurring job {recurring_job_id} had no occurrence with {status}; "
+        f"last={last_occurrences}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_past_job_completes_with_watcher_and_worker(app_services):
+    job = await app_services.tasks.create_task("past job", utcnow() - timedelta(seconds=1))
+    stop_event, tasks = await _run_scheduler(app_services)
+
+    try:
+        completed = await _wait_for_job_status(app_services, job.id, JobStatus.COMPLETED)
+    finally:
+        await _stop_scheduler(stop_event, tasks)
+
+    assert completed.result == "Demo executor completed successfully."
+    assert completed.completed_at is not None
+
+
+@pytest.mark.asyncio
+async def test_future_job_does_not_complete_early(app_services):
+    job = await app_services.tasks.create_task("future job", utcnow() + timedelta(minutes=5))
+    stop_event, tasks = await _run_scheduler(app_services)
+
+    try:
+        await asyncio.sleep(0.25)
+        refreshed = await app_services.tasks.get_task(job.id)
+    finally:
+        await _stop_scheduler(stop_event, tasks)
+
+    assert refreshed.status == JobStatus.PENDING
+    assert refreshed.result is None
+    assert refreshed.started_at is None
+
+
+@pytest.mark.asyncio
+async def test_cancelled_future_job_is_not_executed(app_services):
+    job = await app_services.tasks.create_task("cancelled future job", utcnow() + timedelta(minutes=5))
+    cancelled = await app_services.tasks.cancel_task(job.id, reason="not needed")
+    stop_event, tasks = await _run_scheduler(app_services)
+
+    try:
+        await asyncio.sleep(0.25)
+        refreshed = await app_services.tasks.get_task(job.id)
+    finally:
+        await _stop_scheduler(stop_event, tasks)
+
+    assert cancelled.status == JobStatus.CANCELLED
+    assert refreshed.status == JobStatus.CANCELLED
+    assert refreshed.result is None
+    assert refreshed.started_at is None
+
+
+@pytest.mark.asyncio
+async def test_recurring_series_materializes_and_occurrence_completes(app_services):
+    recurring = await app_services.recurring.create_recurring(
+        "recurring job",
+        ScheduleType.CRON,
+        "* * * * *",
+        "UTC",
+        utcnow() - timedelta(minutes=2),
+        overlap_policy="allow",
+    )
+    stop_event, tasks = await _run_scheduler(app_services)
+
+    try:
+        occurrence = await _wait_for_recurring_occurrence_status(
+            app_services,
+            recurring.id,
+            JobStatus.COMPLETED,
+        )
+    finally:
+        await _stop_scheduler(stop_event, tasks)
+
+    assert occurrence.recurring_job_id == recurring.id
+    assert occurrence.result == "Demo executor completed successfully."
+
+
+@pytest.mark.asyncio
+async def test_dependency_child_waits_then_runs(app_services):
+    parent = await app_services.tasks.create_task("parent job", utcnow() - timedelta(seconds=1))
+    child = await app_services.tasks.create_task(
+        "child job",
+        utcnow() - timedelta(seconds=1),
+        depends_on=[parent.id],
+    )
+    blocked_child = await app_services.tasks.get_task(child.id)
+    stop_event, tasks = await _run_scheduler(app_services)
+
+    try:
+        completed_parent = await _wait_for_job_status(app_services, parent.id, JobStatus.COMPLETED)
+        completed_child = await _wait_for_job_status(app_services, child.id, JobStatus.COMPLETED)
+    finally:
+        await _stop_scheduler(stop_event, tasks)
+
+    assert blocked_child.status == JobStatus.BLOCKED
+    assert completed_parent.completed_at is not None
+    assert completed_child.completed_at is not None
+    assert completed_child.completed_at >= completed_parent.completed_at

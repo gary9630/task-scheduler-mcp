@@ -418,6 +418,35 @@ class JobRepository:
             return _row_to_job(row), True
         return await self._updated_or_existing(job_id, row), False
 
+    async def cancel_running_job(self, job_id: int, result: str) -> Job:
+        job, _ = await self.cancel_running_job_with_change(job_id, result)
+        return job
+
+    async def cancel_running_job_with_change(self, job_id: int, result: str) -> tuple[Job, bool]:
+        result = self._validate_optional_text(result, "result")
+        now = utcnow()
+        row = await self._pool.fetchrow(
+            """
+            UPDATE jobs
+            SET status = 'cancelled',
+                result = $2,
+                locked_by = NULL,
+                lease_expires_at = NULL,
+                cancelled_at = $3,
+                updated_at = $3
+            WHERE id = $1
+              AND status = 'running'
+              AND cancel_requested = TRUE
+            RETURNING *;
+            """,
+            job_id,
+            result,
+            now,
+        )
+        if row is not None:
+            return _row_to_job(row), True
+        return await self._updated_or_existing(job_id, row), False
+
     async def reset_inflight_jobs_on_startup(self) -> int:
         now = utcnow()
         result = await self._pool.execute(
