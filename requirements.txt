@@ -1,0 +1,6 @@
+mcp>=1.12.4
+asyncpg>=0.29
+croniter>=2.0
+python-dateutil>=2.9
+pytest>=8.0
+pytest-asyncio>=0.23
