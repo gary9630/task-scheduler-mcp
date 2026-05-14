@@ -83,6 +83,21 @@ async def test_create_dependency_does_not_block_running_child(job_repo, dependen
 
 
 @pytest.mark.asyncio
+async def test_claim_skips_child_locked_for_dependency_creation(db_pool, job_repo):
+    parent = await job_repo.create_job("parent", DUE_AT)
+    child = await job_repo.create_job("child", DUE_AT)
+
+    async with db_pool.acquire() as conn:
+        async with conn.transaction():
+            locked_child = await job_repo.get_job_for_update(child.id, conn=conn)
+            claimed = await job_repo.claim_due_jobs(DUE_AT)
+
+            assert locked_child.id == child.id
+            assert locked_child.status == JobStatus.PENDING
+            assert [job.id for job in claimed] == [parent.id]
+
+
+@pytest.mark.asyncio
 async def test_child_unblocks_when_parent_completed(job_repo, dependency_service):
     parent = await job_repo.create_job("parent", DUE_AT)
     child = await job_repo.create_job("child", DUE_AT)

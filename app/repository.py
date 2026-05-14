@@ -184,6 +184,20 @@ class JobRepository:
             return None
         return _row_to_job(row)
 
+    async def get_job_for_update(self, job_id: int, conn) -> Job | None:
+        row = await conn.fetchrow(
+            """
+            SELECT *
+            FROM jobs
+            WHERE id = $1
+            FOR UPDATE;
+            """,
+            job_id,
+        )
+        if row is None:
+            return None
+        return _row_to_job(row)
+
     async def cancel_job(self, job_id: int, reason: str | None = None) -> Job:
         reason = self._validate_optional_text(reason, "reason")
         now = utcnow()

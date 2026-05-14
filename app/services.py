@@ -48,7 +48,7 @@ class DependencyService:
         async with self.dependency_repo.transaction() as conn:
             await self.dependency_repo.lock_dependency_graph(conn)
             parent = await self._get_existing_job(parent_job_id, conn=conn)
-            child = await self._get_existing_job(child_job_id, conn=conn)
+            child = await self._get_existing_job_for_update(child_job_id, conn)
             if await self.dependency_repo.has_path(child.id, parent.id, conn=conn):
                 raise ValidationError("dependency cycle would be created")
 
@@ -102,6 +102,12 @@ class DependencyService:
 
     async def _get_existing_job(self, job_id: int, conn=None) -> Job:
         job = await self.job_repo.get_job(job_id, conn=conn)
+        if job is None:
+            raise NotFoundError(f"Job {job_id} was not found")
+        return job
+
+    async def _get_existing_job_for_update(self, job_id: int, conn) -> Job:
+        job = await self.job_repo.get_job_for_update(job_id, conn=conn)
         if job is None:
             raise NotFoundError(f"Job {job_id} was not found")
         return job
