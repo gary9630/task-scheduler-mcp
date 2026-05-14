@@ -114,6 +114,7 @@ def job_to_dict(job) -> dict[str, Any]:
         "result": job.result,
         "error": job.error,
         "cancel_requested": job.cancel_requested,
+        "locked_by": job.locked_by,
         "created_at": format_utc(job.created_at),
         "updated_at": format_utc(job.updated_at),
         "lease_expires_at": _format_optional(job.lease_expires_at),

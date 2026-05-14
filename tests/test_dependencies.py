@@ -8,6 +8,7 @@ from app.time_utils import parse_datetime_to_utc
 
 
 DUE_AT = parse_datetime_to_utc("2025-01-01T00:00:00Z")
+FUTURE_AT = parse_datetime_to_utc("2025-01-01T00:05:00Z")
 
 
 async def _finish_as_completed(job_repo, job_id: int):
@@ -89,15 +90,47 @@ async def test_create_task_with_depends_on_is_blocked_before_dependency_edges(
     monkeypatch,
 ):
     parent = await app_services.tasks.create_task("parent", DUE_AT)
-    original_create_dependency = app_services.dependencies.create_dependency
+    original_create_dependencies = app_services.dependencies.create_dependencies
     observed = {}
 
-    async def create_dependency_with_claim(parent_job_id, child_job_id, trigger_status="completed"):
+    async def create_dependencies_with_claim(parent_job_ids, child_job_id, trigger_status="completed"):
         observed["child_before_edge"] = await job_repo.get_job(child_job_id)
         observed["claimed_ids"] = [
             job.id for job in await app_services.tasks.claim_due_jobs(DUE_AT, limit=10)
         ]
-        return await original_create_dependency(parent_job_id, child_job_id, trigger_status)
+        return await original_create_dependencies(parent_job_ids, child_job_id, trigger_status)
+
+    monkeypatch.setattr(
+        app_services.dependencies,
+        "create_dependencies",
+        create_dependencies_with_claim,
+    )
+
+    child = await app_services.tasks.create_task("child", DUE_AT, depends_on=[parent.id])
+
+    assert observed["child_before_edge"].status == JobStatus.BLOCKED
+    assert child.id not in observed["claimed_ids"]
+
+
+@pytest.mark.asyncio
+async def test_create_task_with_multi_parent_depends_on_is_never_claimable_between_edges(
+    app_services,
+    job_repo,
+    monkeypatch,
+):
+    completed_parent = await app_services.tasks.create_task("completed parent", DUE_AT)
+    pending_parent = await app_services.tasks.create_task("pending parent", FUTURE_AT)
+    await _finish_as_completed(job_repo, completed_parent.id)
+    observed = {}
+
+    original_create_dependency = app_services.dependencies.create_dependency
+
+    async def create_dependency_with_claim(parent_job_id, child_job_id, trigger_status="completed"):
+        dependency = await original_create_dependency(parent_job_id, child_job_id, trigger_status)
+        observed["single_edge_claimed_ids"] = [
+            job.id for job in await app_services.tasks.claim_due_jobs(DUE_AT, limit=10)
+        ]
+        return dependency
 
     monkeypatch.setattr(
         app_services.dependencies,
@@ -105,10 +138,57 @@ async def test_create_task_with_depends_on_is_blocked_before_dependency_edges(
         create_dependency_with_claim,
     )
 
-    child = await app_services.tasks.create_task("child", DUE_AT, depends_on=[parent.id])
+    original_repo_create_dependency = app_services.dependencies.dependency_repo.create_dependency
+    inserted_edge_count = 0
 
-    assert observed["child_before_edge"].status == JobStatus.BLOCKED
-    assert child.id not in observed["claimed_ids"]
+    async def create_dependency_with_mid_batch_claim(
+        parent_job_id,
+        child_job_id,
+        trigger_status,
+        conn=None,
+    ):
+        nonlocal inserted_edge_count
+        dependency = await original_repo_create_dependency(
+            parent_job_id,
+            child_job_id,
+            trigger_status,
+            conn=conn,
+        )
+        inserted_edge_count += 1
+        if inserted_edge_count == 1:
+            observed["batch_edge_claimed_ids"] = [
+                job.id for job in await app_services.tasks.claim_due_jobs(DUE_AT, limit=10)
+            ]
+        return dependency
+
+    monkeypatch.setattr(
+        app_services.dependencies.dependency_repo,
+        "create_dependency",
+        create_dependency_with_mid_batch_claim,
+    )
+
+    child = await app_services.tasks.create_task(
+        "child",
+        DUE_AT,
+        depends_on=[completed_parent.id, pending_parent.id],
+    )
+
+    assert "batch_edge_claimed_ids" in observed
+    assert child.id not in observed["batch_edge_claimed_ids"]
+    assert child.id not in observed.get("single_edge_claimed_ids", [])
+    assert child.status == JobStatus.BLOCKED
+
+    await job_repo.claim_due_jobs(FUTURE_AT)
+    pending_running = await job_repo.start_job(
+        pending_parent.id,
+        worker_id="worker-1",
+        lease_seconds=30,
+    )
+    await job_repo.complete_job(pending_running.id, result="ok")
+    await app_services.dependencies.unblock_satisfied_children(pending_parent.id)
+
+    refreshed_child = await job_repo.get_job(child.id)
+    assert refreshed_child.status == JobStatus.PENDING
 
 
 @pytest.mark.asyncio

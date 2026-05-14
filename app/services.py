@@ -75,8 +75,8 @@ class TaskService:
         )
         if not inserted:
             return job
-        for parent_job_id in parent_job_ids:
-            await self.dependency_service.create_dependency(parent_job_id, job.id)
+        if parent_job_ids:
+            await self.dependency_service.create_dependencies(parent_job_ids, job.id)
         refreshed = await self.job_repo.get_job(job.id)
         if refreshed is None:
             raise NotFoundError(f"Job {job.id} was not found")
@@ -280,32 +280,59 @@ class DependencyService:
         child_job_id: int,
         trigger_status="completed",
     ) -> JobDependency:
-        trigger_status = self._validate_trigger_status(trigger_status)
-        if parent_job_id == child_job_id:
-            raise ValidationError("job cannot depend on itself")
+        dependencies = await self.create_dependencies(
+            [parent_job_id],
+            child_job_id,
+            trigger_status=trigger_status,
+        )
+        return dependencies[0]
 
+    async def create_dependencies(
+        self,
+        parent_job_ids: list[int],
+        child_job_id: int,
+        trigger_status="completed",
+    ) -> list[JobDependency]:
+        trigger_status = self._validate_trigger_status(trigger_status)
+        if not parent_job_ids:
+            return []
+
+        seen_parent_job_ids = set()
+        for parent_job_id in parent_job_ids:
+            if parent_job_id == child_job_id:
+                raise ValidationError("job cannot depend on itself")
+            if parent_job_id in seen_parent_job_ids:
+                raise ValidationError("parent_job_ids contains duplicate job_id")
+            seen_parent_job_ids.add(parent_job_id)
+
+        dependencies = []
+        inserted_dependencies = []
         events = []
         async with self.dependency_repo.transaction() as conn:
             await self.dependency_repo.lock_dependency_graph(conn)
-            parent = await self._get_existing_job_for_update(parent_job_id, conn)
             child = await self._get_existing_job_for_update(child_job_id, conn)
-            existing = await self.dependency_repo.get_dependency(parent.id, child.id, conn=conn)
-            if existing is not None:
-                if existing.trigger_status != trigger_status:
-                    raise ValidationError(
-                        "dependency already exists with a different trigger_status"
-                    )
-                return existing
-            if await self.dependency_repo.has_path(child.id, parent.id, conn=conn):
-                raise ValidationError("dependency cycle would be created")
+            for parent_job_id in parent_job_ids:
+                parent = await self._get_existing_job_for_update(parent_job_id, conn)
+                existing = await self.dependency_repo.get_dependency(parent.id, child.id, conn=conn)
+                if existing is not None:
+                    if existing.trigger_status != trigger_status:
+                        raise ValidationError(
+                            "dependency already exists with a different trigger_status"
+                        )
+                    dependencies.append(existing)
+                    continue
+                if await self.dependency_repo.has_path(child.id, parent.id, conn=conn):
+                    raise ValidationError("dependency cycle would be created")
 
-            dependency = await self.dependency_repo.create_dependency(
-                parent.id,
-                child.id,
-                trigger_status,
-                conn=conn,
-            )
-            if child.status not in TERMINAL_JOB_STATUSES:
+                dependency = await self.dependency_repo.create_dependency(
+                    parent.id,
+                    child.id,
+                    trigger_status,
+                    conn=conn,
+                )
+                dependencies.append(dependency)
+                inserted_dependencies.append(dependency)
+            if inserted_dependencies and child.status not in TERMINAL_JOB_STATUSES:
                 if await self._all_parent_dependencies_satisfied(child.id, conn=conn):
                     updated = await self.dependency_repo.unblock_child_if_blocked(child.id, conn=conn)
                     if updated is not None:
@@ -317,7 +344,10 @@ class DependencyService:
                             )
                         )
                 else:
-                    updated = await self.dependency_repo.block_child_if_non_terminal(child.id, conn=conn)
+                    updated = await self.dependency_repo.block_child_if_non_terminal(
+                        child.id,
+                        conn=conn,
+                    )
                     if updated is not None:
                         events.append(
                             (
@@ -327,19 +357,20 @@ class DependencyService:
                             )
                         )
 
-        await self._append_event(
-            "dependency.created",
-            {
-                "dependency_id": dependency.id,
-                "parent_job_id": dependency.parent_job_id,
-                "child_job_id": dependency.child_job_id,
-                "trigger_status": dependency.trigger_status.value,
-            },
-            job_id=dependency.child_job_id,
-        )
+        for dependency in inserted_dependencies:
+            await self._append_event(
+                "dependency.created",
+                {
+                    "dependency_id": dependency.id,
+                    "parent_job_id": dependency.parent_job_id,
+                    "child_job_id": dependency.child_job_id,
+                    "trigger_status": dependency.trigger_status.value,
+                },
+                job_id=dependency.child_job_id,
+            )
         for event_type, payload, event_job_id in events:
             await self._append_event(event_type, payload, job_id=event_job_id)
-        return dependency
+        return dependencies
 
     async def list_dependencies(self, job_id: int) -> list[JobDependency]:
         await self._get_existing_job(job_id)

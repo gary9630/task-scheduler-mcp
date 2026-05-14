@@ -52,6 +52,7 @@ async def test_task_create_status_list_cancel_contract(app_services):
         "result",
         "error",
         "cancel_requested",
+        "locked_by",
         "created_at",
         "updated_at",
         "lease_expires_at",
@@ -67,6 +68,7 @@ async def test_task_create_status_list_cancel_contract(app_services):
     assert status["attempts"] == 0
     assert status["result"] is None
     assert status["error"] is None
+    assert status["locked_by"] is None
     assert status["dependencies"] == []
 
     listed = await dispatch_tool(app_services, "task.list", {"limit": 200, "offset": 0})

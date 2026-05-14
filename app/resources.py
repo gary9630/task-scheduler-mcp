@@ -1,12 +1,17 @@
 from typing import Any
 
 from app.errors import NotFoundError, ValidationError
-from app.schemas import event_to_dict, job_to_dict, recurring_to_dict
+from app.schemas import dependency_to_dict, event_to_dict, job_to_dict, recurring_to_dict
 
 
 async def read_job_resource(services, job_id: int) -> dict[str, Any]:
     job = await services.tasks.get_task(job_id)
-    return {"job": job_to_dict(job)}
+    dependencies = await services.dependencies.list_dependencies(job.id)
+    serialized = job_to_dict(job)
+    serialized["dependencies"] = [
+        dependency_to_dict(dependency) for dependency in dependencies
+    ]
+    return {"job": serialized}
 
 
 async def read_job_events_resource(services, job_id: int) -> dict[str, Any]:

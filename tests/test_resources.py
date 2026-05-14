@@ -17,7 +17,8 @@ TEN_AFTER = parse_datetime_to_utc("2025-01-01T00:10:00Z")
 
 @pytest.mark.asyncio
 async def test_job_resource_returns_job_details(app_services):
-    job = await app_services.tasks.create_task("send report", NOW)
+    parent = await app_services.tasks.create_task("prepare report", NOW)
+    job = await app_services.tasks.create_task("send report", NOW, depends_on=[parent.id])
 
     resource = await read_job_resource(app_services, job.id)
 
@@ -25,7 +26,16 @@ async def test_job_resource_returns_job_details(app_services):
     assert resource["job"]["job_id"] == job.id
     assert resource["job"]["description"] == "send report"
     assert resource["job"]["scheduled_at"] == "2025-01-01T00:00:00Z"
-    assert resource["job"]["status"] == "pending"
+    assert resource["job"]["status"] == "blocked"
+    assert resource["job"]["dependencies"] == [
+        {
+            "dependency_id": 1,
+            "parent_job_id": parent.id,
+            "child_job_id": job.id,
+            "trigger_status": "completed",
+            "created_at": resource["job"]["dependencies"][0]["created_at"],
+        }
+    ]
 
     with pytest.raises(NotFoundError, match="Job 999 was not found"):
         await read_job_resource(app_services, 999)
