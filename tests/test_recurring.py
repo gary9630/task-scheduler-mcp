@@ -629,6 +629,29 @@ async def test_cancel_with_pending_occurrences_is_atomic(recurring_service, db_p
 
 
 @pytest.mark.asyncio
+async def test_cancel_with_pending_occurrences_emits_job_cancelled_events(app_services):
+    recurring = await app_services.recurring.create_recurring(
+        "send digest",
+        ScheduleType.CRON,
+        "*/5 * * * *",
+        "UTC",
+        NOW,
+    )
+    occurrence = await app_services.recurring.job_repo.create_job(
+        "pending occurrence",
+        FIVE_AFTER,
+        recurring_job_id=recurring.id,
+    )
+
+    await app_services.recurring.cancel(recurring.id, cancel_pending_occurrences=True)
+    events = await app_services.events.list_for_job(occurrence.id)
+
+    assert [event.event_type for event in events] == ["task.cancelled"]
+    assert events[0].payload["reason"] == "recurring job cancelled"
+    assert events[0].recurring_job_id == recurring.id
+
+
+@pytest.mark.asyncio
 async def test_latest_only_misfire_materializes_one_occurrence(recurring_service):
     recurring = await recurring_service.create_recurring(
         "send digest",

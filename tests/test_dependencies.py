@@ -310,6 +310,31 @@ async def test_child_unblocks_when_parent_completed(job_repo, dependency_service
 
 
 @pytest.mark.asyncio
+async def test_child_stays_blocked_until_all_parents_satisfied(job_repo, dependency_service):
+    completed_parent = await job_repo.create_job("completed parent", DUE_AT)
+    pending_parent = await job_repo.create_job("pending parent", DUE_AT)
+    child = await job_repo.create_job("child", DUE_AT)
+    await dependency_service.create_dependencies(
+        [completed_parent.id, pending_parent.id],
+        child.id,
+    )
+
+    await _finish_as_completed(job_repo, completed_parent.id)
+    unblocked = await dependency_service.unblock_satisfied_children(completed_parent.id)
+    still_blocked = await job_repo.get_job(child.id)
+
+    assert unblocked == []
+    assert still_blocked.status == JobStatus.BLOCKED
+
+    await _finish_as_completed(job_repo, pending_parent.id)
+    unblocked = await dependency_service.unblock_satisfied_children(pending_parent.id)
+    refreshed_child = await job_repo.get_job(child.id)
+
+    assert [job.id for job in unblocked] == [child.id]
+    assert refreshed_child.status == JobStatus.PENDING
+
+
+@pytest.mark.asyncio
 async def test_failed_trigger_unblocks_on_failed_parent(job_repo, dependency_service):
     parent = await job_repo.create_job("parent", DUE_AT, max_attempts=1)
     child = await job_repo.create_job("child", DUE_AT)

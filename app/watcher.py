@@ -22,6 +22,7 @@ async def watcher_loop(
                 now,
                 recovery_seconds=recovery_seconds,
             )
+            await services.dependencies.recover_satisfied_dependencies(limit=batch_size)
             due_jobs = await services.tasks.claim_due_jobs(now, limit=batch_size)
             for job in due_jobs:
                 await queue.put(job.id)

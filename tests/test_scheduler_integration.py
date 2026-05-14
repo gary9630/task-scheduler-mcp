@@ -145,6 +145,45 @@ async def test_watcher_recovers_expired_inflight_jobs_before_claiming(app_servic
 
 
 @pytest.mark.asyncio
+async def test_watcher_recovers_satisfied_blocked_dependencies(app_services):
+    parent = await app_services.tasks.create_task("parent", utcnow() - timedelta(minutes=1))
+    child = await app_services.tasks.create_task(
+        "child",
+        utcnow() - timedelta(minutes=1),
+        depends_on=[parent.id],
+    )
+    await app_services.tasks.claim_due_jobs(utcnow(), limit=1)
+    running_parent = await app_services.tasks.start_job(
+        parent.id,
+        worker_id="worker-1",
+        lease_seconds=LEASE_SECONDS,
+    )
+    await app_services.tasks.job_repo.complete_job(running_parent.id, result="ok")
+    assert (await app_services.tasks.get_task(child.id)).status == JobStatus.BLOCKED
+
+    queue = create_job_queue()
+    stop_event = asyncio.Event()
+    watcher = asyncio.create_task(
+        watcher_loop(
+            app_services,
+            queue,
+            interval_seconds=WATCH_INTERVAL,
+            batch_size=10,
+            stop_event=stop_event,
+            recovery_seconds=LEASE_SECONDS,
+        )
+    )
+
+    try:
+        recovered_id = await asyncio.wait_for(queue.get(), timeout=TIMEOUT)
+    finally:
+        await _stop_scheduler(stop_event, [watcher])
+
+    assert recovered_id == child.id
+    assert (await app_services.tasks.get_task(child.id)).status == JobStatus.QUEUED
+
+
+@pytest.mark.asyncio
 async def test_past_job_completes_with_watcher_and_worker(app_services):
     job = await app_services.tasks.create_task("past job", utcnow() - timedelta(seconds=1))
     stop_event, tasks = await _run_scheduler(app_services)

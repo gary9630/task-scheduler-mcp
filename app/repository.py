@@ -860,6 +860,58 @@ class DependencyRepository:
             return None
         return _row_to_job(row)
 
+    async def unblock_satisfied_blocked_children(self, limit=100, conn=None) -> list[Job]:
+        if not isinstance(limit, int) or isinstance(limit, bool):
+            raise ValidationError("limit must be an integer")
+        if limit < 0:
+            raise ValidationError("limit must be non-negative")
+        now = utcnow()
+        executor = conn or self._pool
+        rows = await executor.fetch(
+            """
+            WITH satisfied AS (
+              SELECT child.id
+              FROM jobs AS child
+              WHERE child.status = 'blocked'
+                AND EXISTS (
+                  SELECT 1
+                  FROM job_dependencies AS dependency
+                  WHERE dependency.child_job_id = child.id
+                )
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM job_dependencies AS dependency
+                  INNER JOIN jobs AS parent
+                    ON parent.id = dependency.parent_job_id
+                  WHERE dependency.child_job_id = child.id
+                    AND NOT (
+                      (dependency.trigger_status = 'completed' AND parent.status = 'completed')
+                      OR (dependency.trigger_status = 'failed' AND parent.status = 'failed')
+                      OR (
+                        dependency.trigger_status = 'any'
+                        AND parent.status IN ('completed', 'failed')
+                      )
+                    )
+                )
+              ORDER BY child.id ASC
+              LIMIT $1
+              FOR UPDATE OF child SKIP LOCKED
+            )
+            UPDATE jobs AS job
+            SET status = 'pending',
+                locked_by = NULL,
+                lease_expires_at = NULL,
+                enqueued_at = NULL,
+                started_at = NULL,
+                updated_at = $2
+            WHERE job.id IN (SELECT id FROM satisfied)
+            RETURNING job.*;
+            """,
+            limit,
+            now,
+        )
+        return [_row_to_job(row) for row in rows]
+
     @staticmethod
     def _validate_job_id(job_id: int, field_name: str) -> int:
         if not isinstance(job_id, int) or isinstance(job_id, bool):
@@ -1184,12 +1236,17 @@ class RecurringRepository:
         )
         return [_row_to_job(row) for row in rows]
 
-    async def cancel_pending_occurrences(self, recurring_job_id: int, reason: str, conn=None) -> int:
+    async def cancel_pending_occurrences(
+        self,
+        recurring_job_id: int,
+        reason: str,
+        conn=None,
+    ) -> list[Job]:
         recurring_job_id = self._validate_recurring_job_id(recurring_job_id)
         reason = JobRepository._validate_optional_text(reason, "reason")
         now = utcnow()
         executor = conn or self._pool
-        result = await executor.execute(
+        rows = await executor.fetch(
             """
             UPDATE jobs
             SET status = 'cancelled',
@@ -1197,13 +1254,14 @@ class RecurringRepository:
                 cancelled_at = $3,
                 updated_at = $3
             WHERE recurring_job_id = $1
-              AND status IN ('pending', 'blocked', 'queued');
+              AND status IN ('pending', 'blocked', 'queued')
+            RETURNING *;
             """,
             recurring_job_id,
             reason,
             now,
         )
-        return int(result.rsplit(" ", 1)[-1])
+        return [_row_to_job(row) for row in rows]
 
     @staticmethod
     def _validate_recurring_job_id(recurring_job_id: int) -> int:
