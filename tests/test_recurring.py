@@ -400,6 +400,25 @@ async def test_latest_only_misfire_materializes_one_occurrence(recurring_service
 
 
 @pytest.mark.asyncio
+async def test_latest_only_cron_uses_due_slot_when_now_has_seconds(recurring_service):
+    recurring = await recurring_service.create_recurring(
+        "send digest",
+        ScheduleType.CRON,
+        "*/5 * * * *",
+        "UTC",
+        NOW,
+    )
+
+    occurrences = await recurring_service.materialize_due(parse_datetime_to_utc("2025-01-01T01:00:30Z"))
+    refreshed = await recurring_service.recurring_repo.get_recurring_job(recurring.id)
+
+    assert len(occurrences) == 1
+    assert occurrences[0].scheduled_at == ONE_HOUR
+    assert occurrences[0].idempotency_key == "recurring:1:2025-01-01T01:00:00Z"
+    assert refreshed.next_run_at == ONE_HOUR_FIVE
+
+
+@pytest.mark.asyncio
 async def test_latest_only_rrule_materializes_latest_due_occurrence(recurring_service):
     recurring = await recurring_service.create_recurring(
         "send hourly digest",

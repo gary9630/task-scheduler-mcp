@@ -223,8 +223,9 @@ class RecurringService:
     @staticmethod
     def _latest_cron_run(schedule_expr: str, now_local: datetime) -> datetime:
         try:
-            if croniter.match(schedule_expr, now_local):
-                latest_run = now_local
+            minute_boundary = now_local.replace(second=0, microsecond=0)
+            if croniter.match(schedule_expr, minute_boundary):
+                latest_run = minute_boundary
             else:
                 latest_run = croniter(schedule_expr, now_local).get_prev(datetime)
         except (AttributeError, CroniterBadCronError, TypeError, ValueError) as exc:
