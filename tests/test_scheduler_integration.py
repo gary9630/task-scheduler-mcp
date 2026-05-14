@@ -55,6 +55,24 @@ async def _stop_scheduler(stop_event, tasks):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+async def _run_worker_until_queue_drained(services, queue, executor):
+    stop_event = asyncio.Event()
+    task = asyncio.create_task(
+        worker_loop(
+            "test-worker-1",
+            services,
+            queue,
+            executor,
+            lease_seconds=LEASE_SECONDS,
+            stop_event=stop_event,
+        )
+    )
+    try:
+        await asyncio.wait_for(queue.join(), timeout=TIMEOUT)
+    finally:
+        await _stop_scheduler(stop_event, [task])
+
+
 async def _wait_for_job_status(services, job_id: int, status: JobStatus):
     deadline = asyncio.get_running_loop().time() + TIMEOUT
     last_job = None
@@ -127,6 +145,30 @@ async def test_cancelled_future_job_is_not_executed(app_services):
     assert refreshed.status == JobStatus.CANCELLED
     assert refreshed.result is None
     assert refreshed.started_at is None
+
+
+@pytest.mark.asyncio
+async def test_running_cancelled_job_is_finalized_when_executor_raises(app_services):
+    class CancellingFailingExecutor:
+        async def execute(self, job, job_repo):
+            await app_services.tasks.cancel_task(job.id, reason="stop during execution")
+            raise RuntimeError("executor stopped after cancellation")
+
+    job = await app_services.tasks.create_task(
+        "cancelled running job",
+        utcnow() - timedelta(seconds=1),
+    )
+    claimed = await app_services.tasks.claim_due_jobs(utcnow(), limit=1)
+    queue = create_job_queue()
+    await queue.put(claimed[0].id)
+
+    await _run_worker_until_queue_drained(app_services, queue, CancellingFailingExecutor())
+    refreshed = await app_services.tasks.get_task(job.id)
+
+    assert refreshed.status == JobStatus.CANCELLED
+    assert refreshed.result == "executor stopped after cancellation"
+    assert refreshed.cancel_requested is True
+    assert refreshed.cancelled_at is not None
 
 
 @pytest.mark.asyncio

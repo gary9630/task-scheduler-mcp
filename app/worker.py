@@ -1,6 +1,8 @@
 import asyncio
 import logging
 
+from app.models import JobStatus
+
 logger = logging.getLogger(__name__)
 
 
@@ -27,10 +29,13 @@ async def worker_loop(
             if latest and latest.cancel_requested:
                 await services.tasks.cancel_running_job(job.id, result)
             else:
-                completed = await services.tasks.complete_job(job.id, result)
-                await services.dependencies.unblock_satisfied_children(completed.id)
+                await services.tasks.complete_job(job.id, result)
         except Exception as exc:
             logger.exception("worker failed job_id=%s", job_id)
-            await services.tasks.fail_or_retry_job(job_id, str(exc))
+            latest = await services.tasks.get_job(job_id)
+            if latest.status == JobStatus.RUNNING and latest.cancel_requested:
+                await services.tasks.cancel_running_job(job_id, str(exc))
+            else:
+                await services.tasks.fail_or_retry_job(job_id, str(exc))
         finally:
             queue.task_done()
