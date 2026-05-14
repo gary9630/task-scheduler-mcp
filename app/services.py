@@ -301,6 +301,7 @@ class RecurringService:
         now_local: datetime,
         timezone_info: ZoneInfo,
     ) -> datetime | None:
+        RecurringService._validate_rrule_expr_contains_rule(schedule_expr)
         try:
             if RecurringService._rrule_has_dtstart(schedule_expr):
                 rule = rrulestr(
@@ -312,7 +313,7 @@ class RecurringService:
             else:
                 rule = rrulestr(schedule_expr, dtstart=now_local)
             next_run = rule.after(now_local, inc=False)
-        except (AttributeError, TypeError, ValueError) as exc:
+        except (AttributeError, IndexError, TypeError, ValueError) as exc:
             raise ValidationError("schedule_expr is not a valid RRULE") from exc
         if next_run is None:
             return None
@@ -327,6 +328,7 @@ class RecurringService:
         timezone_name: str,
         timezone_info: ZoneInfo,
     ) -> str:
+        RecurringService._validate_rrule_expr_contains_rule(schedule_expr)
         if RecurringService._rrule_has_dtstart(schedule_expr):
             return RecurringService._apply_timezone_to_floating_dtstart(
                 schedule_expr,
@@ -349,10 +351,11 @@ class RecurringService:
         now_local: datetime,
         timezone_info: ZoneInfo,
     ) -> datetime | None:
+        RecurringService._validate_rrule_expr_contains_rule(schedule_expr)
         try:
             rule = rrulestr(schedule_expr, dtstart=now_local)
             first_run = rule.after(now_local, inc=False)
-        except (AttributeError, TypeError, ValueError) as exc:
+        except (AttributeError, IndexError, TypeError, ValueError) as exc:
             raise ValidationError("schedule_expr is not a valid RRULE") from exc
         if first_run is None:
             return None
@@ -366,6 +369,14 @@ class RecurringService:
             line.strip().upper().startswith("DTSTART")
             for line in schedule_expr.splitlines()
         )
+
+    @staticmethod
+    def _validate_rrule_expr_contains_rule(schedule_expr: str) -> None:
+        lines = [line.strip() for line in schedule_expr.splitlines() if line.strip()]
+        has_rrule_line = any(line.upper().startswith("RRULE:") for line in lines)
+        has_bare_rrule_body = len(lines) == 1 and lines[0].upper().startswith("FREQ=")
+        if not has_rrule_line and not has_bare_rrule_body:
+            raise ValidationError("schedule_expr must contain an RRULE")
 
     @staticmethod
     def _apply_timezone_to_floating_dtstart(schedule_expr: str, timezone_name: str) -> str:

@@ -434,6 +434,18 @@ async def test_create_recurring_validates_schedule_expr(recurring_service):
 
 
 @pytest.mark.asyncio
+async def test_create_recurring_rejects_dtstart_only_rrule(recurring_service):
+    with pytest.raises(ValidationError, match="RRULE"):
+        await recurring_service.create_recurring(
+            "send digest",
+            ScheduleType.RRULE,
+            "DTSTART:20250101T000000",
+            "UTC",
+            NOW,
+        )
+
+
+@pytest.mark.asyncio
 async def test_cancel_with_pending_occurrences_is_atomic(recurring_service, db_pool):
     recurring = await recurring_service.create_recurring(
         "send digest",
