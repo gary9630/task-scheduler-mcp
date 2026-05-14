@@ -6,7 +6,7 @@ A job scheduler with an MCP interface
 ## Documentation
 
 - [Screenshot user guide](docs/user-guide.md)
-- [Project overview page](docs/index.html)
+- [Project overview page](https://gary9630.github.io/task-scheduler-mcp/)
 
 ## Development Setup
 
