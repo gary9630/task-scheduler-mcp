@@ -1,0 +1,496 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="A PostgreSQL-backed stdio MCP server for scheduled one-off, recurring, and dependency-linked tasks."
+    />
+    <title>Task Scheduler MCP</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --bg: #f7f9f8;
+        --ink: #1c2024;
+        --muted: #687076;
+        --line: #dfe3df;
+        --panel: #ffffff;
+        --panel-strong: #edf4f1;
+        --teal: #0c7c72;
+        --mint: #dff3ec;
+        --gold: #f0b13d;
+        --rust: #ba4e2f;
+        --shadow: 0 24px 70px rgba(28, 32, 36, 0.12);
+        --radius: 8px;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        background: linear-gradient(180deg, #ffffff 0%, var(--bg) 48rem);
+        color: var(--ink);
+        font-family:
+          Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        line-height: 1.55;
+      }
+
+      a {
+        color: var(--teal);
+        text-decoration: none;
+      }
+
+      a:hover {
+        text-decoration: underline;
+      }
+
+      .shell {
+        width: min(1160px, calc(100% - 40px));
+        margin: 0 auto;
+      }
+
+      header {
+        padding: 28px 0 16px;
+      }
+
+      nav {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 20px;
+        font-size: 14px;
+      }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        font-weight: 760;
+      }
+
+      .mark {
+        width: 28px;
+        height: 28px;
+        border-radius: 7px;
+        background: linear-gradient(135deg, var(--teal), #28a18f 60%, var(--gold));
+        box-shadow: 0 8px 22px rgba(12, 124, 114, 0.24);
+      }
+
+      .nav-links {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+        gap: 16px;
+      }
+
+      .hero {
+        display: grid;
+        grid-template-columns: minmax(0, 0.92fr) minmax(360px, 1.08fr);
+        gap: 44px;
+        align-items: center;
+        padding: 72px 0 64px;
+      }
+
+      h1,
+      h2,
+      h3 {
+        margin: 0;
+        letter-spacing: 0;
+        line-height: 1.05;
+      }
+
+      h1 {
+        font-size: clamp(42px, 6vw, 78px);
+        max-width: 780px;
+      }
+
+      h2 {
+        font-size: clamp(30px, 4vw, 48px);
+      }
+
+      h3 {
+        font-size: 20px;
+      }
+
+      p {
+        margin: 0;
+      }
+
+      code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 0.92em;
+      }
+
+      figure {
+        margin: 0;
+      }
+
+      .lead {
+        max-width: 660px;
+        margin-top: 22px;
+        color: var(--muted);
+        font-size: 20px;
+      }
+
+      .actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+        margin-top: 30px;
+      }
+
+      .button {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 44px;
+        padding: 0 18px;
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        background: var(--panel);
+        color: var(--ink);
+        font-weight: 700;
+        box-shadow: 0 10px 26px rgba(28, 32, 36, 0.08);
+      }
+
+      .button.primary {
+        border-color: transparent;
+        background: var(--teal);
+        color: #fff;
+      }
+
+      .hero-shot,
+      .media-frame {
+        border: 1px solid rgba(104, 112, 118, 0.18);
+        border-radius: var(--radius);
+        background: var(--panel);
+        box-shadow: var(--shadow);
+        overflow: hidden;
+      }
+
+      .hero-shot img,
+      .media-frame img {
+        display: block;
+        width: 100%;
+        height: auto;
+      }
+
+      .stats {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 1px;
+        border: 1px solid var(--line);
+        border-radius: var(--radius);
+        overflow: hidden;
+        background: var(--line);
+        margin: 10px auto 72px;
+      }
+
+      .stat {
+        background: rgba(255, 255, 255, 0.78);
+        padding: 22px;
+      }
+
+      .stat strong {
+        display: block;
+        font-size: 28px;
+        line-height: 1;
+      }
+
+      .stat span {
+        display: block;
+        margin-top: 8px;
+        color: var(--muted);
+        font-size: 14px;
+      }
+
+      section {
+        padding: 72px 0;
+      }
+
+      .section-head {
+        display: flex;
+        justify-content: space-between;
+        align-items: end;
+        gap: 28px;
+        margin-bottom: 30px;
+      }
+
+      .section-head p {
+        max-width: 560px;
+        color: var(--muted);
+      }
+
+      .grid-3 {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 18px;
+      }
+
+      .tile {
+        border: 1px solid var(--line);
+        border-radius: var(--radius);
+        background: rgba(255, 255, 255, 0.74);
+        padding: 24px;
+      }
+
+      .tile p {
+        margin-top: 12px;
+        color: var(--muted);
+      }
+
+      .workflow {
+        display: grid;
+        grid-template-columns: 0.85fr 1.15fr;
+        gap: 28px;
+        align-items: start;
+      }
+
+      .steps {
+        display: grid;
+        gap: 12px;
+      }
+
+      .step {
+        display: grid;
+        grid-template-columns: 34px 1fr;
+        gap: 14px;
+        padding: 18px;
+        border: 1px solid var(--line);
+        border-radius: var(--radius);
+        background: var(--panel);
+      }
+
+      .step-number {
+        display: grid;
+        place-items: center;
+        width: 34px;
+        height: 34px;
+        border-radius: 7px;
+        background: var(--mint);
+        color: var(--teal);
+        font-weight: 800;
+      }
+
+      .step p {
+        margin-top: 4px;
+        color: var(--muted);
+      }
+
+      .split {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 24px;
+      }
+
+      .code {
+        margin: 18px 0 0;
+        padding: 18px;
+        border-radius: var(--radius);
+        background: #18201f;
+        color: #f5f3ec;
+        overflow-x: auto;
+        font: 13px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+
+      .screens {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 20px;
+      }
+
+      .caption {
+        padding: 14px 16px 16px;
+        color: var(--muted);
+        font-size: 14px;
+        border-top: 1px solid var(--line);
+      }
+
+      .band {
+        background: var(--panel-strong);
+        border-block: 1px solid var(--line);
+      }
+
+      .footer {
+        padding: 42px 0 56px;
+        color: var(--muted);
+        font-size: 14px;
+      }
+
+      @media (max-width: 880px) {
+        .shell {
+          width: min(100% - 28px, 720px);
+        }
+
+        .hero,
+        .workflow,
+        .split {
+          grid-template-columns: 1fr;
+        }
+
+        .stats,
+        .grid-3,
+        .screens {
+          grid-template-columns: 1fr;
+        }
+
+        .section-head {
+          display: block;
+        }
+
+        .section-head p {
+          margin-top: 14px;
+        }
+
+        nav {
+          align-items: flex-start;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="shell">
+      <nav aria-label="Primary navigation">
+        <div class="brand"><span class="mark" aria-hidden="true"></span>Task Scheduler MCP</div>
+        <div class="nav-links">
+          <a href="#features">Features</a>
+          <a href="#workflow">Workflow</a>
+          <a href="#clients">Clients</a>
+          <a href="user-guide.md">User guide</a>
+        </div>
+      </nav>
+    </header>
+
+    <main>
+      <section class="hero shell">
+        <div>
+          <h1>Durable task scheduling for MCP-native coding agents.</h1>
+          <p class="lead">
+            A local stdio MCP server that lets Codex, Claude Code, Claude Desktop, and MCP Inspector create,
+            inspect, cancel, and chain scheduled work backed by PostgreSQL.
+          </p>
+          <div class="actions">
+            <a class="button primary" href="user-guide.md">Read the user guide</a>
+            <a class="button" href="https://github.com/gary9630/task-scheduler-mcp">View on GitHub</a>
+          </div>
+        </div>
+        <figure class="hero-shot">
+          <img
+            src="assets/01-mcp-inspector-connect-and-list-tools.png"
+            alt="MCP Inspector connected to task-scheduler and listing available tools"
+          />
+        </figure>
+      </section>
+
+      <div class="shell stats" aria-label="Project capabilities">
+        <div class="stat"><strong>10</strong><span>MCP tools for one-off, recurring, and dependency workflows</span></div>
+        <div class="stat"><strong>4</strong><span>Resource templates for jobs, events, recurring series, and occurrences</span></div>
+        <div class="stat"><strong>2</strong><span>Prompts for daily review and task planning</span></div>
+        <div class="stat"><strong>119</strong><span>PostgreSQL-backed tests in the verified suite</span></div>
+      </div>
+
+      <section id="features" class="shell">
+        <div class="section-head">
+          <h2>Built for reliable local automation.</h2>
+          <p>
+            PostgreSQL remains the source of truth. The watcher and worker loops recover from interrupted
+            work, respect dependencies, and keep task state inspectable through MCP clients.
+          </p>
+        </div>
+        <div class="grid-3">
+          <article class="tile">
+            <h3>One-off tasks</h3>
+            <p>Create immediate or future tasks, list them by status, inspect lifecycle timestamps, and cancel safely.</p>
+          </article>
+          <article class="tile">
+            <h3>Recurring schedules</h3>
+            <p>Use cron or RRULE with timezone-aware next-run calculation, misfire policy, and overlap control.</p>
+          </article>
+          <article class="tile">
+            <h3>Dependency graphs</h3>
+            <p>Block child tasks until parent conditions are satisfied, with cycle checks and recovery from interrupted unblocks.</p>
+          </article>
+        </div>
+      </section>
+
+      <section id="workflow" class="band">
+        <div class="shell workflow">
+          <div class="steps">
+            <div class="step">
+              <span class="step-number">1</span>
+              <div><h3>Start PostgreSQL</h3><p>Use Docker Compose and create the scheduler test database.</p></div>
+            </div>
+            <div class="step">
+              <span class="step-number">2</span>
+              <div><h3>Launch an MCP client</h3><p>Open MCP Inspector, Codex, Claude Code, or Claude Desktop against the stdio server.</p></div>
+            </div>
+            <div class="step">
+              <span class="step-number">3</span>
+              <div><h3>Schedule and observe</h3><p>Create tasks, inspect resources, render prompts, and verify dependency behavior.</p></div>
+            </div>
+          </div>
+          <div>
+            <h2>Local setup stays explicit.</h2>
+            <p>
+              The server does not silently fall back to SQLite. Set <code>SCHEDULER_DATABASE_URL</code>, keep stdout clean for
+              JSON-RPC, and use the included make targets for repeatable development commands.
+            </p>
+            <pre class="code"><code>make install
+make db-init-test
+make inspector
+make check</code></pre>
+          </div>
+        </div>
+      </section>
+
+      <section id="clients" class="shell">
+        <div class="section-head">
+          <h2>Works in Codex and Claude Code.</h2>
+          <p>
+            The same stdio command exposes the server to agent clients. Tool names may be normalized by the client
+            namespace, but the underlying MCP server surface stays the same.
+          </p>
+        </div>
+        <div class="screens">
+          <figure class="media-frame">
+            <img src="assets/20-codex-mcp-tools.png" alt="Codex showing task scheduler MCP tools" />
+            <figcaption class="caption">Codex can inspect the task scheduler tool surface after the MCP server is enabled.</figcaption>
+          </figure>
+          <figure class="media-frame">
+            <img src="assets/21-claude-code-mcp-tools.png" alt="Claude Code showing task scheduler MCP tools" />
+            <figcaption class="caption">Claude Code sees the same one-off, dependency, and recurring task capabilities.</figcaption>
+          </figure>
+        </div>
+      </section>
+
+      <section class="band">
+        <div class="shell split">
+          <div>
+            <h2>Inspector-verified workflows.</h2>
+            <p>
+              The user guide includes screenshots for task creation, cancellation, listing, recurring lifecycle,
+              dependency blocking, resources, prompts, Codex, and Claude Code.
+            </p>
+            <div class="actions">
+              <a class="button primary" href="user-guide.md">Open the screenshot guide</a>
+            </div>
+          </div>
+          <figure class="media-frame">
+            <img src="assets/15-task-blocked.png" alt="A child task blocked by dependency state in MCP Inspector" />
+            <figcaption class="caption">Dependency-linked tasks remain blocked until all parent conditions are satisfied.</figcaption>
+          </figure>
+        </div>
+      </section>
+    </main>
+
+    <footer class="shell footer">
+      <p>
+        Task Scheduler MCP is a first-version local scheduler server. The executor is intentionally a demo executor:
+        task descriptions are stored as data and are not passed to shell, network, Codex, Claude, or other external adapters.
+      </p>
+    </footer>
+  </body>
+</html>

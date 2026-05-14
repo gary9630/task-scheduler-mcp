@@ -1,6 +1,13 @@
 # task-scheduler-mcp
 A job scheduler with an MCP interface
 
+![MCP Inspector connected to task scheduler](docs/assets/01-mcp-inspector-connect-and-list-tools.png)
+
+## Documentation
+
+- [Screenshot user guide](docs/user-guide.md)
+- [Project overview page](docs/index.html)
+
 ## Development Setup
 
 These commands install the bootstrap dependencies and start the local PostgreSQL
@@ -168,6 +175,8 @@ checkout path. The server process still needs:
 export SCHEDULER_DATABASE_URL=postgresql://scheduler:scheduler@localhost:54329/scheduler
 ```
 
+![Claude Code showing task scheduler MCP tools](docs/assets/21-claude-code-mcp-tools.png)
+
 ## Codex and Other Stdio Clients
 
 Use the same stdio command and environment:
@@ -180,6 +189,30 @@ cd "$REPO_DIR"
 SCHEDULER_DATABASE_URL=postgresql://scheduler:scheduler@localhost:54329/scheduler \
   "$PYTHON_BIN" -m app.mcp_server
 ```
+
+For Codex CLI, install the local server with an explicit repo path and Python
+path:
+
+```bash
+export REPO_DIR=/absolute/path/to/task-scheduler-mcp
+export PYTHON_BIN="$REPO_DIR/.venv/bin/python"
+
+codex mcp add task-scheduler \
+  --env SCHEDULER_DATABASE_URL=postgresql://scheduler:scheduler@localhost:54329/scheduler \
+  --env REPO_DIR="$REPO_DIR" \
+  --env PYTHON_BIN="$PYTHON_BIN" \
+  -- sh -lc 'cd "$REPO_DIR" && exec "$PYTHON_BIN" -m app.mcp_server'
+```
+
+![Codex MCP server enabled](docs/assets/19-codex-mcp.png)
+
+![Codex showing task scheduler MCP tools](docs/assets/20-codex-mcp-tools.png)
+
+## GitHub Pages
+
+This repo includes a static project page at `docs/index.html`. The workflow in
+`.github/workflows/pages.yml` publishes the `docs/` directory to GitHub Pages
+after the branch is merged to `main`, or when the workflow is run manually.
 
 ## Test
 
