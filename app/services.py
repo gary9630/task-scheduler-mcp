@@ -129,6 +129,7 @@ class RecurringService:
                     and recurring.next_run_at < now_utc
                 )
                 if not skip_overlap and not skip_misfire:
+                    # Catch-up intentionally materializes one due occurrence per claim so watcher ticks stay bounded.
                     scheduled_at = self._materialized_scheduled_at(recurring, now_utc)
                     occurrence = await self.job_repo.create_job(
                         recurring.description,
@@ -417,9 +418,12 @@ class RecurringService:
     @staticmethod
     def _validate_overlap_policy(overlap_policy) -> OverlapPolicy:
         try:
-            return OverlapPolicy(overlap_policy)
+            overlap_policy = OverlapPolicy(overlap_policy)
         except (TypeError, ValueError) as exc:
             raise ValidationError("overlap_policy is invalid") from exc
+        if overlap_policy == OverlapPolicy.QUEUE:
+            raise ValidationError("overlap_policy queue is not supported")
+        return overlap_policy
 
     @staticmethod
     def _validate_schedule_expr(schedule_expr) -> str:

@@ -116,6 +116,19 @@ async def test_create_recurring_normalizes_timezone_name(recurring_service):
 
 
 @pytest.mark.asyncio
+async def test_create_recurring_rejects_queue_overlap_policy(recurring_service):
+    with pytest.raises(ValidationError):
+        await recurring_service.create_recurring(
+            "send digest",
+            ScheduleType.CRON,
+            "*/5 * * * *",
+            "UTC",
+            NOW,
+            overlap_policy="queue",
+        )
+
+
+@pytest.mark.asyncio
 async def test_pause_resume_cancel_recurring_job(recurring_service):
     recurring = await recurring_service.create_recurring(
         "send digest",
@@ -264,6 +277,43 @@ async def test_skip_misfire_advances_without_creating_missed_occurrence(recurrin
     assert listed == []
     assert refreshed.next_run_at > NOW
     assert refreshed.last_materialized_at is None
+
+
+@pytest.mark.asyncio
+async def test_catch_up_misfire_materializes_one_due_occurrence_per_call(recurring_service):
+    start = parse_datetime_to_utc("2024-12-31T23:55:00Z")
+    recurring = await recurring_service.create_recurring(
+        "send digest",
+        ScheduleType.CRON,
+        "*/1 * * * *",
+        "UTC",
+        start,
+        misfire_policy="catch_up",
+        overlap_policy="allow",
+    )
+
+    first = await recurring_service.materialize_due(NOW)
+    after_first = await recurring_service.recurring_repo.get_recurring_job(recurring.id)
+    first_listed = await recurring_service.recurring_repo.list_occurrences(recurring.id)
+    second = await recurring_service.materialize_due(NOW)
+    after_second = await recurring_service.recurring_repo.get_recurring_job(recurring.id)
+    listed = await recurring_service.recurring_repo.list_occurrences(recurring.id)
+
+    assert [job.scheduled_at for job in first] == [
+        parse_datetime_to_utc("2024-12-31T23:56:00Z")
+    ]
+    assert len(first_listed) == 1
+    assert after_first.next_run_at == parse_datetime_to_utc("2024-12-31T23:57:00Z")
+    assert after_first.next_run_at <= NOW
+    assert [job.scheduled_at for job in second] == [
+        parse_datetime_to_utc("2024-12-31T23:57:00Z")
+    ]
+    assert after_second.next_run_at == parse_datetime_to_utc("2024-12-31T23:58:00Z")
+    assert after_second.next_run_at <= NOW
+    assert [job.scheduled_at for job in listed] == [
+        parse_datetime_to_utc("2024-12-31T23:56:00Z"),
+        parse_datetime_to_utc("2024-12-31T23:57:00Z"),
+    ]
 
 
 @pytest.mark.asyncio
