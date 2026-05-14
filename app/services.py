@@ -122,7 +122,11 @@ class RecurringService:
                     )
                     occurrences.append(occurrence)
 
-                next_run_at = self._next_after_materialization(recurring, now_utc)
+                next_run_at = self._next_after_materialization(
+                    recurring,
+                    now_utc,
+                    advance_from_now=skip_overlap,
+                )
                 await self.recurring_repo.advance_next_run(
                     recurring.id,
                     next_run_at,
@@ -138,9 +142,14 @@ class RecurringService:
             raise NotFoundError(f"Recurring job {recurring_job_id} was not found")
         return recurring
 
-    def _next_after_materialization(self, recurring: RecurringJob, now) -> datetime:
+    def _next_after_materialization(
+        self,
+        recurring: RecurringJob,
+        now,
+        advance_from_now=False,
+    ) -> datetime:
         timezone_info = self._validate_timezone(recurring.timezone)
-        if recurring.misfire_policy == MisfirePolicy.LATEST_ONLY:
+        if advance_from_now or recurring.misfire_policy == MisfirePolicy.LATEST_ONLY:
             base = now
         else:
             base = recurring.next_run_at

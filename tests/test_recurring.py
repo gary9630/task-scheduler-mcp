@@ -174,6 +174,33 @@ async def test_skip_overlap_advances_without_creating_occurrence(recurring_servi
 
 
 @pytest.mark.asyncio
+async def test_skip_overlap_advances_past_now_for_catch_up_misfire(recurring_service):
+    start = parse_datetime_to_utc("2024-12-31T23:58:00Z")
+    recurring = await recurring_service.create_recurring(
+        "send digest",
+        ScheduleType.CRON,
+        "*/1 * * * *",
+        "UTC",
+        start,
+        misfire_policy="catch_up",
+        overlap_policy="skip",
+    )
+    existing = await recurring_service.job_repo.create_job(
+        "existing occurrence",
+        recurring.next_run_at,
+        recurring_job_id=recurring.id,
+    )
+
+    occurrences = await recurring_service.materialize_due(NOW)
+    refreshed = await recurring_service.recurring_repo.get_recurring_job(recurring.id)
+    listed = await recurring_service.recurring_repo.list_occurrences(recurring.id)
+
+    assert occurrences == []
+    assert listed == [existing]
+    assert refreshed.next_run_at > NOW
+
+
+@pytest.mark.asyncio
 async def test_latest_only_misfire_materializes_one_occurrence(recurring_service):
     recurring = await recurring_service.create_recurring(
         "send digest",
