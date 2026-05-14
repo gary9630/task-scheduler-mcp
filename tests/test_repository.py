@@ -396,6 +396,36 @@ async def test_cancel_completed_job_does_not_mutate_terminal_state(job_repo):
 
 
 @pytest.mark.asyncio
+async def test_cancel_job_with_change_reports_only_real_transition(job_repo):
+    pending = await job_repo.create_job("cancel once", DUE_AT)
+
+    first_cancel, first_changed = await job_repo.cancel_job_with_change(pending.id)
+    second_cancel, second_changed = await job_repo.cancel_job_with_change(pending.id)
+
+    assert first_cancel.status == JobStatus.CANCELLED
+    assert first_changed is True
+    assert second_cancel.status == JobStatus.CANCELLED
+    assert second_changed is False
+
+
+@pytest.mark.asyncio
+async def test_running_cancel_request_with_change_reports_only_first_request(job_repo):
+    job = await job_repo.create_job("running", DUE_AT)
+    await job_repo.claim_due_jobs(DUE_AT)
+    running = await job_repo.start_job(job.id, worker_id="worker-1", lease_seconds=30)
+
+    first_cancel, first_changed = await job_repo.cancel_job_with_change(running.id)
+    second_cancel, second_changed = await job_repo.cancel_job_with_change(running.id)
+
+    assert first_cancel.status == JobStatus.RUNNING
+    assert first_cancel.cancel_requested is True
+    assert first_changed is True
+    assert second_cancel.status == JobStatus.RUNNING
+    assert second_cancel.cancel_requested is True
+    assert second_changed is False
+
+
+@pytest.mark.asyncio
 async def test_claim_due_jobs_moves_pending_to_queued(job_repo):
     due = await job_repo.create_job("ready", DUE_AT)
 
@@ -478,6 +508,21 @@ async def test_complete_job_marks_running_job_completed(job_repo):
 
 
 @pytest.mark.asyncio
+async def test_complete_job_with_change_reports_only_running_transition(job_repo):
+    job = await job_repo.create_job("ready", DUE_AT)
+    await job_repo.claim_due_jobs(DUE_AT)
+    running = await job_repo.start_job(job.id, worker_id="worker-1", lease_seconds=30)
+
+    completed, changed = await job_repo.complete_job_with_change(running.id, result="ok")
+    repeated, repeated_changed = await job_repo.complete_job_with_change(running.id, result="again")
+
+    assert completed.status == JobStatus.COMPLETED
+    assert changed is True
+    assert repeated.status == JobStatus.COMPLETED
+    assert repeated_changed is False
+
+
+@pytest.mark.asyncio
 async def test_fail_or_retry_requeues_until_max_attempts(job_repo):
     job = await job_repo.create_job("flaky", DUE_AT, max_attempts=2)
     await job_repo.claim_due_jobs(DUE_AT)
@@ -500,6 +545,21 @@ async def test_fail_or_retry_requeues_until_max_attempts(job_repo):
     assert failed.error == "permanent"
     assert failed.locked_by is None
     assert failed.lease_expires_at is None
+
+
+@pytest.mark.asyncio
+async def test_fail_or_retry_job_with_change_reports_only_running_transition(job_repo):
+    job = await job_repo.create_job("flaky", DUE_AT, max_attempts=1)
+    await job_repo.claim_due_jobs(DUE_AT)
+    running = await job_repo.start_job(job.id, worker_id="worker-1", lease_seconds=30)
+
+    failed, changed = await job_repo.fail_or_retry_job_with_change(running.id, error="boom")
+    repeated, repeated_changed = await job_repo.fail_or_retry_job_with_change(running.id, error="again")
+
+    assert failed.status == JobStatus.FAILED
+    assert changed is True
+    assert repeated.status == JobStatus.FAILED
+    assert repeated_changed is False
 
 
 @pytest.mark.asyncio

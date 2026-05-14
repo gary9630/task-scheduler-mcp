@@ -58,24 +58,28 @@ class TaskService:
         parent_job_ids = self._validate_depends_on(depends_on)
         if parent_job_ids and self.dependency_service is None:
             raise ValidationError("dependency service is required for depends_on")
-        for parent_job_id in parent_job_ids:
-            await self._get_existing_job(parent_job_id)
-
         existing_job = None
         if idempotency_key is not None:
             existing_job = await self.job_repo.get_job_by_idempotency_key(idempotency_key)
+            if existing_job is not None:
+                return existing_job
 
-        job = await self.job_repo.create_job(
+        for parent_job_id in parent_job_ids:
+            await self._get_existing_job(parent_job_id)
+
+        job, inserted = await self.job_repo.create_job_with_inserted(
             description,
             scheduled_at,
             idempotency_key=idempotency_key,
         )
+        if not inserted:
+            return job
         for parent_job_id in parent_job_ids:
             await self.dependency_service.create_dependency(parent_job_id, job.id)
         refreshed = await self.job_repo.get_job(job.id)
         if refreshed is None:
             raise NotFoundError(f"Job {job.id} was not found")
-        if existing_job is None:
+        if inserted:
             await self._append_event(
                 "task.created",
                 {
@@ -107,19 +111,13 @@ class TaskService:
         return await self._get_existing_job(job_id)
 
     async def cancel_task(self, job_id: int, reason: str | None = None) -> Job:
-        before = await self._get_existing_job(job_id)
-        job = await self.job_repo.cancel_job(job_id, reason=reason)
-        cancelled_now = (
-            before.status in {JobStatus.PENDING, JobStatus.BLOCKED, JobStatus.QUEUED}
-            and job.status == JobStatus.CANCELLED
-        )
-        cancel_requested_now = (
-            before.status == JobStatus.RUNNING
-            and before.cancel_requested is False
-            and job.cancel_requested is True
-        )
-        if cancelled_now or cancel_requested_now:
-            event_type = "task.cancel_requested" if cancel_requested_now else "task.cancelled"
+        job, changed = await self.job_repo.cancel_job_with_change(job_id, reason=reason)
+        if changed:
+            event_type = (
+                "task.cancel_requested"
+                if job.status == JobStatus.RUNNING and job.cancel_requested
+                else "task.cancelled"
+            )
             await self._append_event(
                 event_type,
                 {"job_id": job.id, "status": job.status.value, "reason": reason},
@@ -128,9 +126,8 @@ class TaskService:
         return job
 
     async def complete_task(self, job_id: int, result: str) -> Job:
-        before = await self._get_existing_job(job_id)
-        job = await self.job_repo.complete_job(job_id, result)
-        if before.status == JobStatus.RUNNING and job.status == JobStatus.COMPLETED:
+        job, changed = await self.job_repo.complete_job_with_change(job_id, result)
+        if changed and job.status == JobStatus.COMPLETED:
             await self._append_event(
                 "task.completed",
                 {"job_id": job.id, "result": job.result},
@@ -141,9 +138,8 @@ class TaskService:
         return job
 
     async def fail_or_retry_task(self, job_id: int, error: str) -> Job:
-        before = await self._get_existing_job(job_id)
-        job = await self.job_repo.fail_or_retry_job(job_id, error)
-        if before.status != JobStatus.RUNNING:
+        job, changed = await self.job_repo.fail_or_retry_job_with_change(job_id, error)
+        if not changed:
             return job
         if job.status == JobStatus.FAILED:
             await self._append_event(
@@ -412,13 +408,12 @@ class RecurringService:
         return recurring
 
     async def pause(self, recurring_job_id: int) -> RecurringJob:
-        before = await self._get_existing(recurring_job_id)
-        recurring = await self.recurring_repo.update_recurring_status(
+        recurring, changed = await self.recurring_repo.update_recurring_status_with_change(
             recurring_job_id,
             RecurringStatus.PAUSED,
             only_status=RecurringStatus.ACTIVE,
         )
-        if before.status == RecurringStatus.ACTIVE and recurring.status == RecurringStatus.PAUSED:
+        if changed:
             await self._append_event(
                 "recurring.paused",
                 {"recurring_job_id": recurring.id, "status": recurring.status.value},
@@ -437,21 +432,22 @@ class RecurringService:
             timezone_info,
             now,
         )
-        resumed = await self.recurring_repo.update_recurring_status(
+        resumed, changed = await self.recurring_repo.update_recurring_status_with_change(
             recurring_job_id,
             RecurringStatus.ACTIVE,
             next_run_at=next_run_at,
             only_status=RecurringStatus.PAUSED,
         )
-        await self._append_event(
-            "recurring.resumed",
-            {
-                "recurring_job_id": resumed.id,
-                "status": resumed.status.value,
-                "next_run_at": format_utc(resumed.next_run_at),
-            },
-            recurring_job_id=resumed.id,
-        )
+        if changed:
+            await self._append_event(
+                "recurring.resumed",
+                {
+                    "recurring_job_id": resumed.id,
+                    "status": resumed.status.value,
+                    "next_run_at": format_utc(resumed.next_run_at),
+                },
+                recurring_job_id=resumed.id,
+            )
         return resumed
 
     async def cancel(
@@ -459,10 +455,11 @@ class RecurringService:
         recurring_job_id: int,
         cancel_pending_occurrences=False,
     ) -> RecurringJob:
-        before = await self._get_existing(recurring_job_id)
         if not cancel_pending_occurrences:
-            recurring = await self.recurring_repo.cancel_recurring_job(recurring_job_id)
-            if before.status != RecurringStatus.CANCELLED:
+            recurring, changed = await self.recurring_repo.cancel_recurring_job_with_change(
+                recurring_job_id
+            )
+            if changed:
                 await self._append_event(
                     "recurring.cancelled",
                     {"recurring_job_id": recurring.id, "cancel_pending_occurrences": False},
@@ -471,13 +468,16 @@ class RecurringService:
             return recurring
 
         async with self.recurring_repo.transaction() as conn:
-            recurring = await self.recurring_repo.cancel_recurring_job(recurring_job_id, conn=conn)
+            recurring, changed = await self.recurring_repo.cancel_recurring_job_with_change(
+                recurring_job_id,
+                conn=conn,
+            )
             cancelled_count = await self.recurring_repo.cancel_pending_occurrences(
                 recurring_job_id,
                 "recurring job cancelled",
                 conn=conn,
             )
-        if before.status != RecurringStatus.CANCELLED:
+        if changed:
             await self._append_event(
                 "recurring.cancelled",
                 {

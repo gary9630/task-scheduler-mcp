@@ -92,6 +92,27 @@ class JobRepository:
         max_attempts=3,
         conn=None,
     ) -> Job:
+        job, _ = await self.create_job_with_inserted(
+            description,
+            scheduled_at,
+            idempotency_key=idempotency_key,
+            recurring_job_id=recurring_job_id,
+            status=status,
+            max_attempts=max_attempts,
+            conn=conn,
+        )
+        return job
+
+    async def create_job_with_inserted(
+        self,
+        description,
+        scheduled_at,
+        idempotency_key=None,
+        recurring_job_id=None,
+        status=JobStatus.PENDING,
+        max_attempts=3,
+        conn=None,
+    ) -> tuple[Job, bool]:
         description = self._validate_description(description)
         scheduled_at = self._validate_scheduled_at(scheduled_at)
         status = self._validate_status(status)
@@ -117,8 +138,7 @@ class JobRepository:
                   updated_at
                 )
                 VALUES ($1, $2, $3, $4, 0, $5, $6, $7, $8, $8)
-                ON CONFLICT (idempotency_key) DO UPDATE
-                SET idempotency_key = EXCLUDED.idempotency_key
+                ON CONFLICT (idempotency_key) DO NOTHING
                 RETURNING *;
                 """,
                 description,
@@ -132,6 +152,16 @@ class JobRepository:
             )
         except asyncpg.ForeignKeyViolationError as exc:
             raise ValidationError("recurring_job_id does not reference an existing recurring job") from exc
+        inserted = row is not None
+        if row is None:
+            if idempotency_key is None:
+                raise ValidationError("job could not be created")
+            row = await executor.fetchrow(
+                "SELECT * FROM jobs WHERE idempotency_key = $1;",
+                idempotency_key,
+            )
+            if row is None:
+                raise ValidationError("idempotency_key conflict could not be resolved")
         job = _row_to_job(row)
         self._validate_recurring_idempotency_result(
             job,
@@ -139,7 +169,7 @@ class JobRepository:
             scheduled_at,
             recurring_job_id,
         )
-        return job
+        return job, inserted
 
     async def list_jobs(
         self,
@@ -212,6 +242,14 @@ class JobRepository:
         return _row_to_job(row)
 
     async def cancel_job(self, job_id: int, reason: str | None = None) -> Job:
+        job, _ = await self.cancel_job_with_change(job_id, reason)
+        return job
+
+    async def cancel_job_with_change(
+        self,
+        job_id: int,
+        reason: str | None = None,
+    ) -> tuple[Job, bool]:
         reason = self._validate_optional_text(reason, "reason")
         now = utcnow()
         row = await self._pool.fetchrow(
@@ -236,7 +274,10 @@ class JobRepository:
                 END,
                 updated_at = $3
             WHERE id = $1
-              AND status IN ('pending', 'blocked', 'queued', 'running')
+              AND (
+                status IN ('pending', 'blocked', 'queued')
+                OR (status = 'running' AND cancel_requested = FALSE)
+              )
             RETURNING *;
             """,
             job_id,
@@ -247,8 +288,8 @@ class JobRepository:
             refreshed = await self.get_job(job_id)
             if refreshed is None:
                 raise NotFoundError(f"Job {job_id} was not found")
-            return refreshed
-        return _row_to_job(row)
+            return refreshed, False
+        return _row_to_job(row), True
 
     async def claim_due_jobs(self, now, limit=100) -> list[Job]:
         if limit < 0:
@@ -311,6 +352,10 @@ class JobRepository:
         return _row_to_job(row)
 
     async def complete_job(self, job_id: int, result: str) -> Job:
+        job, _ = await self.complete_job_with_change(job_id, result)
+        return job
+
+    async def complete_job_with_change(self, job_id: int, result: str) -> tuple[Job, bool]:
         result = self._validate_optional_text(result, "result")
         now = utcnow()
         row = await self._pool.fetchrow(
@@ -330,9 +375,15 @@ class JobRepository:
             result,
             now,
         )
-        return await self._updated_or_existing(job_id, row)
+        if row is not None:
+            return _row_to_job(row), True
+        return await self._updated_or_existing(job_id, row), False
 
     async def fail_or_retry_job(self, job_id: int, error: str) -> Job:
+        job, _ = await self.fail_or_retry_job_with_change(job_id, error)
+        return job
+
+    async def fail_or_retry_job_with_change(self, job_id: int, error: str) -> tuple[Job, bool]:
         error = self._validate_optional_text(error, "error")
         now = utcnow()
         row = await self._pool.fetchrow(
@@ -363,7 +414,9 @@ class JobRepository:
             error,
             now,
         )
-        return await self._updated_or_existing(job_id, row)
+        if row is not None:
+            return _row_to_job(row), True
+        return await self._updated_or_existing(job_id, row), False
 
     async def reset_inflight_jobs_on_startup(self) -> int:
         now = utcnow()
@@ -808,6 +861,23 @@ class RecurringRepository:
         only_status: RecurringStatus | None = None,
         conn=None,
     ) -> RecurringJob:
+        recurring, _ = await self.update_recurring_status_with_change(
+            recurring_job_id,
+            status,
+            next_run_at=next_run_at,
+            only_status=only_status,
+            conn=conn,
+        )
+        return recurring
+
+    async def update_recurring_status_with_change(
+        self,
+        recurring_job_id: int,
+        status: RecurringStatus,
+        next_run_at=None,
+        only_status: RecurringStatus | None = None,
+        conn=None,
+    ) -> tuple[RecurringJob, bool]:
         recurring_job_id = self._validate_recurring_job_id(recurring_job_id)
         status = self._validate_recurring_status(status)
         if only_status is not None:
@@ -830,6 +900,7 @@ class RecurringRepository:
                 next_run_at = COALESCE($3, next_run_at),
                 updated_at = $4
             WHERE id = $1
+              AND status <> $2
               {status_filter}
             RETURNING *;
             """,
@@ -839,8 +910,8 @@ class RecurringRepository:
             refreshed = await self.get_recurring_job(recurring_job_id, conn=conn)
             if refreshed is None:
                 raise NotFoundError(f"Recurring job {recurring_job_id} was not found")
-            return refreshed
-        return _row_to_recurring_job(row)
+            return refreshed, False
+        return _row_to_recurring_job(row), True
 
     async def cancel_recurring_job(
         self,
@@ -848,8 +919,21 @@ class RecurringRepository:
         conn=None,
         last_materialized_at=None,
     ) -> RecurringJob:
+        recurring, _ = await self.cancel_recurring_job_with_change(
+            recurring_job_id,
+            conn=conn,
+            last_materialized_at=last_materialized_at,
+        )
+        return recurring
+
+    async def cancel_recurring_job_with_change(
+        self,
+        recurring_job_id: int,
+        conn=None,
+        last_materialized_at=None,
+    ) -> tuple[RecurringJob, bool]:
         if last_materialized_at is None:
-            return await self.update_recurring_status(
+            return await self.update_recurring_status_with_change(
                 recurring_job_id,
                 RecurringStatus.CANCELLED,
                 conn=conn,
@@ -866,6 +950,7 @@ class RecurringRepository:
                 last_materialized_at = $2,
                 updated_at = $3
             WHERE id = $1
+              AND status <> 'cancelled'
             RETURNING *;
             """,
             recurring_job_id,
@@ -873,8 +958,11 @@ class RecurringRepository:
             now,
         )
         if row is None:
-            raise NotFoundError(f"Recurring job {recurring_job_id} was not found")
-        return _row_to_recurring_job(row)
+            refreshed = await self.get_recurring_job(recurring_job_id, conn=conn)
+            if refreshed is None:
+                raise NotFoundError(f"Recurring job {recurring_job_id} was not found")
+            return refreshed, False
+        return _row_to_recurring_job(row), True
 
     async def claim_due_recurring_jobs(
         self,

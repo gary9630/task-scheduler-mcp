@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 
 from app.errors import NotFoundError, ValidationError
@@ -240,6 +242,55 @@ async def test_idempotent_task_create_with_depends_on_does_not_duplicate_events(
 
 
 @pytest.mark.asyncio
+async def test_idempotent_task_create_replay_with_different_depends_on_does_not_mutate(
+    app_services,
+):
+    first_parent = await dispatch_tool(
+        app_services,
+        "task.create",
+        {"description": "first parent", "scheduled_at": SCHEDULED_AT},
+    )
+    second_parent = await dispatch_tool(
+        app_services,
+        "task.create",
+        {"description": "second parent", "scheduled_at": SCHEDULED_AT},
+    )
+    created = await dispatch_tool(
+        app_services,
+        "task.create",
+        {
+            "description": "child",
+            "scheduled_at": SCHEDULED_AT,
+            "idempotency_key": "request-1",
+            "depends_on": [first_parent["job_id"]],
+        },
+    )
+    replay = await dispatch_tool(
+        app_services,
+        "task.create",
+        {
+            "description": "child",
+            "scheduled_at": SCHEDULED_AT,
+            "idempotency_key": "request-1",
+            "depends_on": [second_parent["job_id"]],
+        },
+    )
+
+    dependencies = await dispatch_tool(
+        app_services,
+        "task.dependency.list",
+        {"job_id": created["job_id"]},
+    )
+    events = await app_services.events.list_for_job(created["job_id"])
+
+    assert replay["job_id"] == created["job_id"]
+    assert dependencies["count"] == 1
+    assert dependencies["dependencies"][0]["parent_job_id"] == first_parent["job_id"]
+    assert [event.event_type for event in events].count("task.created") == 1
+    assert [event.event_type for event in events].count("dependency.created") == 1
+
+
+@pytest.mark.asyncio
 async def test_dependency_create_is_idempotent_for_same_trigger(app_services):
     parent = await dispatch_tool(
         app_services,
@@ -326,6 +377,41 @@ async def test_completion_failure_retry_events_require_running_transition(app_se
     assert await app_services.events.list_for_job(completed.id) == []
     assert await app_services.events.list_for_job(pending_retry.id) == []
     assert await app_services.events.list_for_job(failed.id) == []
+
+
+@pytest.mark.asyncio
+async def test_concurrent_task_cancel_emits_single_lifecycle_event(app_services, monkeypatch):
+    created = await dispatch_tool(
+        app_services,
+        "task.create",
+        {"description": "cancel once", "scheduled_at": SCHEDULED_AT},
+    )
+    calls = 0
+    release = asyncio.Event()
+    if hasattr(app_services.tasks.job_repo, "cancel_job_with_change"):
+        original_cancel = app_services.tasks.job_repo.cancel_job_with_change
+        patched_name = "cancel_job_with_change"
+    else:
+        original_cancel = app_services.tasks.job_repo.cancel_job
+        patched_name = "cancel_job"
+
+    async def cancel_after_both_call(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            release.set()
+        await release.wait()
+        return await original_cancel(*args, **kwargs)
+
+    monkeypatch.setattr(app_services.tasks.job_repo, patched_name, cancel_after_both_call)
+
+    await asyncio.gather(
+        dispatch_tool(app_services, "task.cancel", {"job_id": created["job_id"]}),
+        dispatch_tool(app_services, "task.cancel", {"job_id": created["job_id"]}),
+    )
+    events = await app_services.events.list_for_job(created["job_id"])
+
+    assert [event.event_type for event in events].count("task.cancelled") == 1
 
 
 @pytest.mark.asyncio

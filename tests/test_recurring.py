@@ -159,6 +159,45 @@ async def test_pause_resume_cancel_recurring_job(recurring_service):
 
 
 @pytest.mark.asyncio
+async def test_recurring_status_with_change_reports_only_real_transitions(recurring_service):
+    recurring = await recurring_service.create_recurring(
+        "send digest",
+        ScheduleType.CRON,
+        "*/5 * * * *",
+        "UTC",
+        NOW,
+    )
+
+    paused, pause_changed = await recurring_service.recurring_repo.update_recurring_status_with_change(
+        recurring.id,
+        RecurringStatus.PAUSED,
+        only_status=RecurringStatus.ACTIVE,
+    )
+    repeated_pause, repeated_pause_changed = (
+        await recurring_service.recurring_repo.update_recurring_status_with_change(
+            recurring.id,
+            RecurringStatus.PAUSED,
+            only_status=RecurringStatus.ACTIVE,
+        )
+    )
+    cancelled, cancel_changed = await recurring_service.recurring_repo.cancel_recurring_job_with_change(
+        recurring.id
+    )
+    repeated_cancel, repeated_cancel_changed = (
+        await recurring_service.recurring_repo.cancel_recurring_job_with_change(recurring.id)
+    )
+
+    assert paused.status == RecurringStatus.PAUSED
+    assert pause_changed is True
+    assert repeated_pause.status == RecurringStatus.PAUSED
+    assert repeated_pause_changed is False
+    assert cancelled.status == RecurringStatus.CANCELLED
+    assert cancel_changed is True
+    assert repeated_cancel.status == RecurringStatus.CANCELLED
+    assert repeated_cancel_changed is False
+
+
+@pytest.mark.asyncio
 async def test_pause_resume_do_not_reactivate_cancelled_recurring_job(recurring_service):
     recurring = await recurring_service.create_recurring(
         "send digest",
