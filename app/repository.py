@@ -85,9 +85,9 @@ class JobRepository:
         status = self._validate_status(status)
         max_attempts = self._validate_max_attempts(max_attempts)
         idempotency_key = self._validate_idempotency_key(idempotency_key)
-        recurring_job_id = await self._validate_recurring_job_id(recurring_job_id)
         now = utcnow()
         executor = conn or self._pool
+        recurring_job_id = await self._validate_recurring_job_id(recurring_job_id, executor)
         try:
             row = await executor.fetchrow(
                 """
@@ -387,7 +387,11 @@ class JobRepository:
             raise ValidationError("idempotency_key must be 128 characters or fewer")
         return idempotency_key
 
-    async def _validate_recurring_job_id(self, recurring_job_id: int | None) -> int | None:
+    async def _validate_recurring_job_id(
+        self,
+        recurring_job_id: int | None,
+        executor=None,
+    ) -> int | None:
         if recurring_job_id is None:
             return None
         if not isinstance(recurring_job_id, int) or isinstance(recurring_job_id, bool):
@@ -395,7 +399,8 @@ class JobRepository:
         if recurring_job_id < 1:
             raise ValidationError("recurring_job_id must be a positive integer")
 
-        exists = await self._pool.fetchval(
+        executor = executor or self._pool
+        exists = await executor.fetchval(
             "SELECT EXISTS (SELECT 1 FROM recurring_jobs WHERE id = $1);",
             recurring_job_id,
         )

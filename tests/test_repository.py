@@ -134,6 +134,60 @@ async def test_create_job_allows_none_and_existing_recurring_job(job_repo, db_po
 
 
 @pytest.mark.asyncio
+async def test_create_job_uses_conn_for_recurring_validation_when_provided():
+    from app.repository import JobRepository
+
+    class FailingPool:
+        async def fetchval(self, *args, **kwargs):
+            raise AssertionError("pool fetchval should not be used when conn is provided")
+
+    class RecordingConn:
+        def __init__(self):
+            self.fetchval_called = False
+
+        async def fetchval(self, *args, **kwargs):
+            self.fetchval_called = True
+            return True
+
+        async def fetchrow(self, *args, **kwargs):
+            return {
+                "id": 1,
+                "description": "recurring occurrence",
+                "scheduled_at": DUE_AT,
+                "bucket_start": DUE_AT,
+                "status": "pending",
+                "attempts": 0,
+                "max_attempts": 3,
+                "created_at": DUE_AT,
+                "updated_at": DUE_AT,
+                "idempotency_key": None,
+                "recurring_job_id": 1,
+                "result": None,
+                "error": None,
+                "cancel_requested": False,
+                "locked_by": None,
+                "lease_expires_at": None,
+                "enqueued_at": None,
+                "started_at": None,
+                "completed_at": None,
+                "cancelled_at": None,
+            }
+
+    conn = RecordingConn()
+    repo = JobRepository(FailingPool())
+
+    job = await repo.create_job(
+        "recurring occurrence",
+        DUE_AT,
+        recurring_job_id=1,
+        conn=conn,
+    )
+
+    assert conn.fetchval_called is True
+    assert job.recurring_job_id == 1
+
+
+@pytest.mark.asyncio
 async def test_get_job_returns_created_job_and_missing_none(job_repo):
     created = await job_repo.create_job("lookup", DUE_AT)
 
