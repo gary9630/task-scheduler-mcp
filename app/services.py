@@ -1,4 +1,6 @@
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from croniter import CroniterBadCronError, croniter
@@ -17,6 +19,7 @@ from app.models import (
     TriggerStatus,
 )
 from app.repository import DependencyRepository, JobRepository, RecurringRepository
+from app.time_utils import format_utc
 
 
 TERMINAL_JOB_STATUSES = {
@@ -26,14 +29,155 @@ TERMINAL_JOB_STATUSES = {
 }
 
 
+@dataclass(frozen=True)
+class AppServices:
+    tasks: Any
+    recurring: Any
+    dependencies: Any
+    events: Any
+
+
+class TaskService:
+    def __init__(
+        self,
+        job_repo: JobRepository,
+        dependency_service=None,
+        event_repo=None,
+    ):
+        self.job_repo = job_repo
+        self.dependency_service = dependency_service
+        self.event_repo = event_repo
+
+    async def create_task(
+        self,
+        description,
+        scheduled_at,
+        idempotency_key=None,
+        depends_on=None,
+    ) -> Job:
+        if depends_on is not None and not isinstance(depends_on, list):
+            raise ValidationError("depends_on must be a list")
+        if depends_on is not None and self.dependency_service is None:
+            raise ValidationError("dependency service is required for depends_on")
+
+        job = await self.job_repo.create_job(
+            description,
+            scheduled_at,
+            idempotency_key=idempotency_key,
+        )
+        await self._append_event(
+            "task.created",
+            {
+                "job_id": job.id,
+                "status": job.status.value,
+                "idempotency_key": job.idempotency_key,
+            },
+            job_id=job.id,
+        )
+
+        if depends_on is None:
+            return job
+        for parent_job_id in depends_on:
+            await self.dependency_service.create_dependency(parent_job_id, job.id)
+        refreshed = await self.job_repo.get_job(job.id)
+        if refreshed is None:
+            raise NotFoundError(f"Job {job.id} was not found")
+        return refreshed
+
+    async def list_tasks(
+        self,
+        status=None,
+        recurring_job_id=None,
+        limit=50,
+        offset=0,
+    ) -> list[Job]:
+        limit = self._validate_limit(limit)
+        offset = self._validate_offset(offset)
+        return await self.job_repo.list_jobs(
+            status=status,
+            recurring_job_id=recurring_job_id,
+            limit=limit,
+            offset=offset,
+        )
+
+    async def get_task(self, job_id: int) -> Job:
+        job = await self.job_repo.get_job(job_id)
+        if job is None:
+            raise NotFoundError(f"Job {job_id} was not found")
+        return job
+
+    async def cancel_task(self, job_id: int, reason: str | None = None) -> Job:
+        job = await self.job_repo.cancel_job(job_id, reason=reason)
+        event_type = "task.cancel_requested" if job.cancel_requested else "task.cancelled"
+        await self._append_event(
+            event_type,
+            {"job_id": job.id, "status": job.status.value, "reason": reason},
+            job_id=job.id,
+        )
+        return job
+
+    async def complete_task(self, job_id: int, result: str) -> Job:
+        job = await self.job_repo.complete_job(job_id, result)
+        if job.status == JobStatus.COMPLETED:
+            await self._append_event(
+                "task.completed",
+                {"job_id": job.id, "result": job.result},
+                job_id=job.id,
+            )
+            if self.dependency_service is not None:
+                await self.dependency_service.unblock_satisfied_children(job.id)
+        return job
+
+    async def fail_or_retry_task(self, job_id: int, error: str) -> Job:
+        job = await self.job_repo.fail_or_retry_job(job_id, error)
+        if job.status == JobStatus.FAILED:
+            await self._append_event(
+                "task.failed",
+                {"job_id": job.id, "attempts": job.attempts, "error": job.error},
+                job_id=job.id,
+            )
+            if self.dependency_service is not None:
+                await self.dependency_service.unblock_satisfied_children(job.id)
+        elif job.status == JobStatus.PENDING:
+            await self._append_event(
+                "task.retry_scheduled",
+                {"job_id": job.id, "attempts": job.attempts, "error": job.error},
+                job_id=job.id,
+            )
+        return job
+
+    async def _append_event(self, event_type: str, payload: dict, **references) -> None:
+        if self.event_repo is None:
+            return
+        await self.event_repo.append(event_type, payload, **references)
+
+    @staticmethod
+    def _validate_limit(limit: int) -> int:
+        if not isinstance(limit, int) or isinstance(limit, bool):
+            raise ValidationError("limit must be an integer")
+        if limit < 0:
+            raise ValidationError("limit must be non-negative")
+        return min(limit, 100)
+
+    @staticmethod
+    def _validate_offset(offset: int) -> int:
+        if not isinstance(offset, int) or isinstance(offset, bool):
+            raise ValidationError("offset must be an integer")
+        if offset < 0:
+            raise ValidationError("offset must be non-negative")
+        return offset
+
+
 class DependencyService:
     def __init__(
         self,
         dependency_repo: DependencyRepository,
         job_repo: JobRepository,
+        event_repo=None,
     ):
         self.dependency_repo = dependency_repo
         self.job_repo = job_repo
+        self.event_repo = event_repo
 
     async def create_dependency(
         self,
@@ -45,6 +189,7 @@ class DependencyService:
         if parent_job_id == child_job_id:
             raise ValidationError("job cannot depend on itself")
 
+        events = []
         async with self.dependency_repo.transaction() as conn:
             await self.dependency_repo.lock_dependency_graph(conn)
             parent = await self._get_existing_job_for_update(parent_job_id, conn)
@@ -60,10 +205,39 @@ class DependencyService:
             )
             if child.status not in TERMINAL_JOB_STATUSES:
                 if await self._all_parent_dependencies_satisfied(child.id, conn=conn):
-                    await self.dependency_repo.unblock_child_if_blocked(child.id, conn=conn)
+                    updated = await self.dependency_repo.unblock_child_if_blocked(child.id, conn=conn)
+                    if updated is not None:
+                        events.append(
+                            (
+                                "task.unblocked",
+                                {"job_id": updated.id, "reason": "dependency satisfied"},
+                                updated.id,
+                            )
+                        )
                 else:
-                    await self.dependency_repo.block_child_if_non_terminal(child.id, conn=conn)
-            return dependency
+                    updated = await self.dependency_repo.block_child_if_non_terminal(child.id, conn=conn)
+                    if updated is not None:
+                        events.append(
+                            (
+                                "task.blocked",
+                                {"job_id": updated.id, "reason": "dependency unsatisfied"},
+                                updated.id,
+                            )
+                        )
+
+        await self._append_event(
+            "dependency.created",
+            {
+                "dependency_id": dependency.id,
+                "parent_job_id": dependency.parent_job_id,
+                "child_job_id": dependency.child_job_id,
+                "trigger_status": dependency.trigger_status.value,
+            },
+            job_id=dependency.child_job_id,
+        )
+        for event_type, payload, event_job_id in events:
+            await self._append_event(event_type, payload, job_id=event_job_id)
+        return dependency
 
     async def list_dependencies(self, job_id: int) -> list[JobDependency]:
         await self._get_existing_job(job_id)
@@ -82,7 +256,21 @@ class DependencyService:
                 updated = await self.dependency_repo.unblock_child_if_blocked(child.id)
                 if updated is not None:
                     unblocked.append(updated)
+                    await self._append_event(
+                        "task.unblocked",
+                        {
+                            "job_id": updated.id,
+                            "parent_job_id": parent_job_id,
+                            "dependency_id": dependency.id,
+                        },
+                        job_id=updated.id,
+                    )
         return unblocked
+
+    async def _append_event(self, event_type: str, payload: dict, **references) -> None:
+        if self.event_repo is None:
+            return
+        await self.event_repo.append(event_type, payload, **references)
 
     async def _all_parent_dependencies_satisfied(self, child_job_id: int, conn=None) -> bool:
         dependencies = await self.dependency_repo.parents_for_child(child_job_id, conn=conn)
@@ -156,7 +344,7 @@ class RecurringService:
             )
         next_run_at = self._next_run_at(schedule_type, schedule_expr, timezone_info, now)
 
-        return await self.recurring_repo.create_recurring_job(
+        recurring = await self.recurring_repo.create_recurring_job(
             description,
             schedule_type,
             schedule_expr,
@@ -165,13 +353,29 @@ class RecurringService:
             misfire_policy,
             overlap_policy,
         )
+        await self._append_event(
+            "recurring.created",
+            {
+                "recurring_job_id": recurring.id,
+                "schedule_type": recurring.schedule_type.value,
+                "next_run_at": format_utc(recurring.next_run_at),
+            },
+            recurring_job_id=recurring.id,
+        )
+        return recurring
 
     async def pause(self, recurring_job_id: int) -> RecurringJob:
-        return await self.recurring_repo.update_recurring_status(
+        recurring = await self.recurring_repo.update_recurring_status(
             recurring_job_id,
             RecurringStatus.PAUSED,
             only_status=RecurringStatus.ACTIVE,
         )
+        await self._append_event(
+            "recurring.paused",
+            {"recurring_job_id": recurring.id, "status": recurring.status.value},
+            recurring_job_id=recurring.id,
+        )
+        return recurring
 
     async def resume(self, recurring_job_id: int, now) -> RecurringJob:
         recurring = await self._get_existing(recurring_job_id)
@@ -184,12 +388,22 @@ class RecurringService:
             timezone_info,
             now,
         )
-        return await self.recurring_repo.update_recurring_status(
+        resumed = await self.recurring_repo.update_recurring_status(
             recurring_job_id,
             RecurringStatus.ACTIVE,
             next_run_at=next_run_at,
             only_status=RecurringStatus.PAUSED,
         )
+        await self._append_event(
+            "recurring.resumed",
+            {
+                "recurring_job_id": resumed.id,
+                "status": resumed.status.value,
+                "next_run_at": format_utc(resumed.next_run_at),
+            },
+            recurring_job_id=resumed.id,
+        )
+        return resumed
 
     async def cancel(
         self,
@@ -197,20 +411,37 @@ class RecurringService:
         cancel_pending_occurrences=False,
     ) -> RecurringJob:
         if not cancel_pending_occurrences:
-            return await self.recurring_repo.cancel_recurring_job(recurring_job_id)
+            recurring = await self.recurring_repo.cancel_recurring_job(recurring_job_id)
+            await self._append_event(
+                "recurring.cancelled",
+                {"recurring_job_id": recurring.id, "cancel_pending_occurrences": False},
+                recurring_job_id=recurring.id,
+            )
+            return recurring
 
         async with self.recurring_repo.transaction() as conn:
             recurring = await self.recurring_repo.cancel_recurring_job(recurring_job_id, conn=conn)
-            await self.recurring_repo.cancel_pending_occurrences(
+            cancelled_count = await self.recurring_repo.cancel_pending_occurrences(
                 recurring_job_id,
                 "recurring job cancelled",
                 conn=conn,
             )
+        await self._append_event(
+            "recurring.cancelled",
+            {
+                "recurring_job_id": recurring.id,
+                "cancel_pending_occurrences": True,
+                "cancelled_occurrence_count": cancelled_count,
+            },
+            recurring_job_id=recurring.id,
+        )
         return recurring
 
     async def materialize_due(self, now, limit=100) -> list[Job]:
         now_utc = self._to_utc(now)
         occurrences: list[Job] = []
+        materialized_events = []
+        recurring_cancel_events = []
 
         async with self.recurring_repo.transaction() as conn:
             recurring_jobs = await self.recurring_repo.claim_due_recurring_jobs(
@@ -243,6 +474,7 @@ class RecurringService:
                         conn=conn,
                     )
                     occurrences.append(occurrence)
+                    materialized_events.append((recurring, occurrence))
 
                 materialized_at = occurrence.scheduled_at if occurrence is not None else None
                 next_run_at = self._next_after_materialization(
@@ -256,6 +488,7 @@ class RecurringService:
                         conn=conn,
                         last_materialized_at=materialized_at,
                     )
+                    recurring_cancel_events.append(recurring.id)
                 else:
                     await self.recurring_repo.advance_next_run(
                         recurring.id,
@@ -264,7 +497,29 @@ class RecurringService:
                         conn=conn,
                     )
 
+        for recurring, occurrence in materialized_events:
+            await self._append_event(
+                "recurring.materialized",
+                {
+                    "recurring_job_id": recurring.id,
+                    "job_id": occurrence.id,
+                    "scheduled_at": format_utc(occurrence.scheduled_at),
+                },
+                job_id=occurrence.id,
+                recurring_job_id=recurring.id,
+            )
+        for recurring_job_id in recurring_cancel_events:
+            await self._append_event(
+                "recurring.cancelled",
+                {"recurring_job_id": recurring_job_id, "reason": "no future occurrences"},
+                recurring_job_id=recurring_job_id,
+            )
         return occurrences
+
+    async def _append_event(self, event_type: str, payload: dict, **references) -> None:
+        if self.event_repo is None:
+            return
+        await self.event_repo.append(event_type, payload, **references)
 
     async def _get_existing(self, recurring_job_id: int) -> RecurringJob:
         recurring = await self.recurring_repo.get_recurring_job(recurring_job_id)
