@@ -1,7 +1,9 @@
+import asyncio
 from datetime import timezone
 
 import pytest
 
+from app.errors import ValidationError
 from app.models import JobStatus, RecurringStatus, ScheduleType
 from app.time_utils import parse_datetime_to_utc
 
@@ -89,7 +91,7 @@ async def test_pause_resume_do_not_reactivate_cancelled_recurring_job(recurring_
 
 
 @pytest.mark.asyncio
-async def test_claim_due_recurring_jobs_claims_series_once_until_advanced(recurring_service):
+async def test_claim_due_recurring_jobs_requires_transaction_conn(recurring_service):
     recurring = await recurring_service.create_recurring(
         "send digest",
         ScheduleType.CRON,
@@ -98,11 +100,11 @@ async def test_claim_due_recurring_jobs_claims_series_once_until_advanced(recurr
         NOW,
     )
 
-    first_claim = await recurring_service.recurring_repo.claim_due_recurring_jobs(FIVE_AFTER, limit=1)
-    second_claim = await recurring_service.recurring_repo.claim_due_recurring_jobs(FIVE_AFTER, limit=1)
+    with pytest.raises(ValidationError):
+        await recurring_service.recurring_repo.claim_due_recurring_jobs(FIVE_AFTER, limit=1)
+    refreshed = await recurring_service.recurring_repo.get_recurring_job(recurring.id)
 
-    assert [series.id for series in first_claim] == [recurring.id]
-    assert second_claim == []
+    assert refreshed.next_run_at == FIVE_AFTER
 
 
 @pytest.mark.asyncio
@@ -126,6 +128,27 @@ async def test_materialize_due_recurring_job_creates_occurrence(recurring_servic
     assert occurrences[0].scheduled_at.tzinfo == timezone.utc
     assert occurrences[0].recurring_job_id == recurring.id
     assert refreshed.next_run_at == TEN_AFTER
+    assert listed == occurrences
+
+
+@pytest.mark.asyncio
+async def test_concurrent_materialize_due_does_not_duplicate_occurrence(recurring_service):
+    recurring = await recurring_service.create_recurring(
+        "send digest",
+        ScheduleType.CRON,
+        "*/5 * * * *",
+        "UTC",
+        NOW,
+    )
+
+    batches = await asyncio.gather(
+        recurring_service.materialize_due(FIVE_AFTER),
+        recurring_service.materialize_due(FIVE_AFTER),
+    )
+    occurrences = [job for batch in batches for job in batch]
+    listed = await recurring_service.recurring_repo.list_occurrences(recurring.id)
+
+    assert len(occurrences) == 1
     assert listed == occurrences
 
 

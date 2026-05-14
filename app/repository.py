@@ -425,8 +425,6 @@ class JobRepository:
 
 
 class RecurringRepository:
-    _CLAIMED_NEXT_RUN_AT = datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
-
     def __init__(self, pool: asyncpg.Pool):
         self._pool = pool
 
@@ -541,33 +539,21 @@ class RecurringRepository:
     ) -> list[RecurringJob]:
         if limit < 0:
             raise ValidationError("limit must be non-negative")
+        if conn is None:
+            raise ValidationError("claim_due_recurring_jobs requires a transaction connection")
         now = _to_utc(now)
-        executor = conn or self._pool
-        rows = await executor.fetch(
+        rows = await conn.fetch(
             """
-            WITH due AS (
-              SELECT *
-              FROM recurring_jobs
-              WHERE status = 'active'
-                AND next_run_at <= $1
-              ORDER BY next_run_at ASC, id ASC
-              LIMIT $2
-              FOR UPDATE SKIP LOCKED
-            ),
-            claimed AS (
-              UPDATE recurring_jobs
-              SET next_run_at = $3,
-                  updated_at = $1
-              WHERE id IN (SELECT id FROM due)
-              RETURNING id
-            )
-            SELECT due.*
-            FROM due
-            JOIN claimed USING (id);
+            SELECT *
+            FROM recurring_jobs
+            WHERE status = 'active'
+              AND next_run_at <= $1
+            ORDER BY next_run_at ASC, id ASC
+            LIMIT $2
+            FOR UPDATE SKIP LOCKED;
             """,
             now,
             limit,
-            self._CLAIMED_NEXT_RUN_AT,
         )
         recurring_jobs = [_row_to_recurring_job(row) for row in rows]
         return sorted(recurring_jobs, key=lambda job: (job.next_run_at, job.id))
