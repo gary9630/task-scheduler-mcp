@@ -105,15 +105,22 @@ Prompts:
 
 ## Claude Desktop
 
-Use absolute paths for `command` and `cwd`. For this checkout:
+Claude Desktop requires literal absolute paths for `command` and `cwd`.
+Replace the placeholders before pasting the JSON:
+
+- `<REPO_DIR>`: absolute path to this checkout, for example
+  `/Users/you/src/task-scheduler-mcp`
+- `<PYTHON_BIN>`: absolute path to the virtualenv Python for this checkout,
+  usually `<REPO_DIR>/.venv/bin/python` on macOS/Linux or
+  `<REPO_DIR>\.venv\Scripts\python.exe` on Windows
 
 ```json
 {
   "mcpServers": {
     "task-scheduler": {
-      "command": "/Users/Paichenhung/Desktop/Github-gary9630/task-scheduler-mcp/.worktrees/task-scheduler-mcp-impl/.venv/bin/python",
+      "command": "<PYTHON_BIN>",
       "args": ["-m", "app.mcp_server"],
-      "cwd": "/Users/Paichenhung/Desktop/Github-gary9630/task-scheduler-mcp/.worktrees/task-scheduler-mcp-impl",
+      "cwd": "<REPO_DIR>",
       "env": {
         "SCHEDULER_DATABASE_URL": "postgresql://scheduler:scheduler@localhost:54329/scheduler"
       }
@@ -122,14 +129,17 @@ Use absolute paths for `command` and `cwd`. For this checkout:
 }
 ```
 
-Adjust the two absolute paths if your checkout is elsewhere.
-
 ## Claude Code
 
-Register the stdio server with an absolute Python path:
+From the project checkout, define reusable shell variables and register the
+stdio server:
 
 ```bash
-claude mcp add task-scheduler /Users/Paichenhung/Desktop/Github-gary9630/task-scheduler-mcp/.worktrees/task-scheduler-mcp-impl/.venv/bin/python -m app.mcp_server
+export REPO_DIR=/absolute/path/to/task-scheduler-mcp
+export PYTHON_BIN="$REPO_DIR/.venv/bin/python"
+
+cd "$REPO_DIR"
+claude mcp add task-scheduler "$PYTHON_BIN" -m app.mcp_server
 ```
 
 Run Claude Code from the project directory, or configure the server cwd to the
@@ -144,9 +154,12 @@ export SCHEDULER_DATABASE_URL=postgresql://scheduler:scheduler@localhost:54329/s
 Use the same stdio command and environment:
 
 ```bash
-cd /Users/Paichenhung/Desktop/Github-gary9630/task-scheduler-mcp/.worktrees/task-scheduler-mcp-impl
+export REPO_DIR=/absolute/path/to/task-scheduler-mcp
+export PYTHON_BIN="$REPO_DIR/.venv/bin/python"
+
+cd "$REPO_DIR"
 SCHEDULER_DATABASE_URL=postgresql://scheduler:scheduler@localhost:54329/scheduler \
-  /Users/Paichenhung/Desktop/Github-gary9630/task-scheduler-mcp/.worktrees/task-scheduler-mcp-impl/.venv/bin/python -m app.mcp_server
+  "$PYTHON_BIN" -m app.mcp_server
 ```
 
 ## Test
