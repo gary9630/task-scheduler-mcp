@@ -34,7 +34,6 @@ venv:
 	@test -x "$(PYTHON_BIN)" || $(PYTHON) -m venv "$(VENV)"
 
 install: venv
-	$(PIP) install --upgrade pip
 	$(PIP) install -r requirements.txt
 
 db-up:
