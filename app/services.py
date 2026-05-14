@@ -38,6 +38,7 @@ class RecurringService:
         overlap_policy="skip",
     ) -> RecurringJob:
         schedule_type = self._validate_schedule_type(schedule_type)
+        timezone_name = self._validate_timezone_name(timezone_name)
         timezone_info = self._validate_timezone(timezone_name)
         misfire_policy = self._validate_misfire_policy(misfire_policy)
         overlap_policy = self._validate_overlap_policy(overlap_policy)
@@ -383,12 +384,17 @@ class RecurringService:
         return getattr(timezone_info, "key", "UTC")
 
     @staticmethod
-    def _validate_timezone(timezone_name: str) -> ZoneInfo:
+    def _validate_timezone_name(timezone_name: str) -> str:
         if not isinstance(timezone_name, str):
             raise ValidationError("timezone must be a string")
         timezone_name = timezone_name.strip()
         if not timezone_name:
             raise ValidationError("timezone is required")
+        return timezone_name
+
+    @staticmethod
+    def _validate_timezone(timezone_name: str) -> ZoneInfo:
+        timezone_name = RecurringService._validate_timezone_name(timezone_name)
         try:
             return ZoneInfo(timezone_name)
         except ZoneInfoNotFoundError as exc:

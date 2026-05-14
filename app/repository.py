@@ -583,6 +583,9 @@ class RecurringRepository:
             raise ValidationError("limit must be non-negative")
         if conn is None:
             raise ValidationError("claim_due_recurring_jobs requires a transaction connection")
+        is_in_transaction = getattr(conn, "is_in_transaction", None)
+        if not callable(is_in_transaction) or not is_in_transaction():
+            raise ValidationError("claim_due_recurring_jobs requires an active transaction")
         now = _to_utc(now)
         rows = await conn.fetch(
             """

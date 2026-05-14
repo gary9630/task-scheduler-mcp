@@ -101,6 +101,21 @@ async def test_rrule_floating_dtstart_uses_supplied_timezone(recurring_service):
 
 
 @pytest.mark.asyncio
+async def test_create_recurring_normalizes_timezone_name(recurring_service):
+    recurring = await recurring_service.create_recurring(
+        "send digest",
+        ScheduleType.RRULE,
+        "FREQ=DAILY;COUNT=2",
+        " UTC ",
+        NOW,
+    )
+
+    assert recurring.timezone == "UTC"
+    assert "DTSTART;TZID=UTC:" in recurring.schedule_expr
+    assert "DTSTART;TZID= UTC :" not in recurring.schedule_expr
+
+
+@pytest.mark.asyncio
 async def test_pause_resume_cancel_recurring_job(recurring_service):
     recurring = await recurring_service.create_recurring(
         "send digest",
@@ -154,6 +169,28 @@ async def test_claim_due_recurring_jobs_requires_transaction_conn(recurring_serv
 
     with pytest.raises(ValidationError):
         await recurring_service.recurring_repo.claim_due_recurring_jobs(FIVE_AFTER, limit=1)
+    refreshed = await recurring_service.recurring_repo.get_recurring_job(recurring.id)
+
+    assert refreshed.next_run_at == FIVE_AFTER
+
+
+@pytest.mark.asyncio
+async def test_claim_due_recurring_jobs_requires_active_transaction_conn(recurring_service, db_pool):
+    recurring = await recurring_service.create_recurring(
+        "send digest",
+        ScheduleType.CRON,
+        "*/5 * * * *",
+        "UTC",
+        NOW,
+    )
+
+    async with db_pool.acquire() as conn:
+        with pytest.raises(ValidationError):
+            await recurring_service.recurring_repo.claim_due_recurring_jobs(
+                FIVE_AFTER,
+                limit=1,
+                conn=conn,
+            )
     refreshed = await recurring_service.recurring_repo.get_recurring_job(recurring.id)
 
     assert refreshed.next_run_at == FIVE_AFTER
