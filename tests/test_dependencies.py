@@ -83,6 +83,35 @@ async def test_create_dependency_does_not_block_running_child(job_repo, dependen
 
 
 @pytest.mark.asyncio
+async def test_create_task_with_depends_on_is_blocked_before_dependency_edges(
+    app_services,
+    job_repo,
+    monkeypatch,
+):
+    parent = await app_services.tasks.create_task("parent", DUE_AT)
+    original_create_dependency = app_services.dependencies.create_dependency
+    observed = {}
+
+    async def create_dependency_with_claim(parent_job_id, child_job_id, trigger_status="completed"):
+        observed["child_before_edge"] = await job_repo.get_job(child_job_id)
+        observed["claimed_ids"] = [
+            job.id for job in await app_services.tasks.claim_due_jobs(DUE_AT, limit=10)
+        ]
+        return await original_create_dependency(parent_job_id, child_job_id, trigger_status)
+
+    monkeypatch.setattr(
+        app_services.dependencies,
+        "create_dependency",
+        create_dependency_with_claim,
+    )
+
+    child = await app_services.tasks.create_task("child", DUE_AT, depends_on=[parent.id])
+
+    assert observed["child_before_edge"].status == JobStatus.BLOCKED
+    assert child.id not in observed["claimed_ids"]
+
+
+@pytest.mark.asyncio
 async def test_claim_skips_child_locked_for_dependency_creation(db_pool, job_repo):
     parent = await job_repo.create_job("parent", DUE_AT)
     child = await job_repo.create_job("child", DUE_AT)
@@ -95,6 +124,39 @@ async def test_claim_skips_child_locked_for_dependency_creation(db_pool, job_rep
             assert locked_child.id == child.id
             assert locked_child.status == JobStatus.PENDING
             assert [job.id for job in claimed] == [parent.id]
+
+
+@pytest.mark.asyncio
+async def test_claim_skips_erroneously_pending_child_with_unsatisfied_dependency(
+    db_pool,
+    job_repo,
+    dependency_service,
+):
+    parent = await job_repo.create_job("parent", DUE_AT)
+    child = await job_repo.create_job("child", DUE_AT)
+    await dependency_service.create_dependency(parent.id, child.id)
+    await db_pool.execute("UPDATE jobs SET status = 'pending' WHERE id = $1;", child.id)
+
+    claimed = await job_repo.claim_due_jobs(DUE_AT)
+
+    assert [job.id for job in claimed] == [parent.id]
+    assert (await job_repo.get_job(child.id)).status == JobStatus.PENDING
+
+
+@pytest.mark.asyncio
+async def test_start_job_refuses_queued_child_with_unsatisfied_dependency(
+    job_repo,
+    dependency_service,
+):
+    parent = await job_repo.create_job("parent", DUE_AT)
+    child = await job_repo.create_job("child", DUE_AT)
+    await job_repo.claim_due_jobs(DUE_AT)
+    await dependency_service.create_dependency(parent.id, child.id)
+
+    started = await job_repo.start_job(child.id, worker_id="worker-1", lease_seconds=30)
+
+    assert started is None
+    assert (await job_repo.get_job(child.id)).status == JobStatus.QUEUED
 
 
 @pytest.mark.asyncio

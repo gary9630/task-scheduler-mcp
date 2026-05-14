@@ -75,6 +75,7 @@ async def server_lifespan(_server: Server) -> AsyncIterator[AppContext]:
                     settings.watch_interval_seconds,
                     settings.watch_batch_size,
                     stop_event,
+                    recovery_seconds=settings.worker_lease_seconds,
                 ),
                 name="task-scheduler-watcher",
             )

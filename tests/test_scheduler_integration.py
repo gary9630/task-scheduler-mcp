@@ -100,6 +100,51 @@ async def _wait_for_recurring_occurrence_status(services, recurring_job_id: int,
 
 
 @pytest.mark.asyncio
+async def test_watcher_recovers_expired_inflight_jobs_before_claiming(app_services, db_pool):
+    queued = await app_services.tasks.create_task("queued", utcnow() - timedelta(minutes=1))
+    running = await app_services.tasks.create_task("running", utcnow() - timedelta(minutes=1))
+    await app_services.tasks.claim_due_jobs(utcnow(), limit=2)
+    await app_services.tasks.start_job(running.id, worker_id="worker-1", lease_seconds=LEASE_SECONDS)
+    expired_at = utcnow() - timedelta(seconds=LEASE_SECONDS + 5)
+    await db_pool.execute(
+        """
+        UPDATE jobs
+        SET enqueued_at = CASE WHEN id = $1 THEN $3 ELSE enqueued_at END,
+            lease_expires_at = CASE WHEN id = $2 THEN $3 ELSE lease_expires_at END
+        WHERE id = ANY($4::bigint[]);
+        """,
+        queued.id,
+        running.id,
+        expired_at,
+        [queued.id, running.id],
+    )
+    queue = create_job_queue()
+    stop_event = asyncio.Event()
+    watcher = asyncio.create_task(
+        watcher_loop(
+            app_services,
+            queue,
+            interval_seconds=WATCH_INTERVAL,
+            batch_size=10,
+            stop_event=stop_event,
+            recovery_seconds=LEASE_SECONDS,
+        )
+    )
+
+    try:
+        recovered_ids = {
+            await asyncio.wait_for(queue.get(), timeout=TIMEOUT),
+            await asyncio.wait_for(queue.get(), timeout=TIMEOUT),
+        }
+    finally:
+        await _stop_scheduler(stop_event, [watcher])
+
+    assert recovered_ids == {queued.id, running.id}
+    assert (await app_services.tasks.get_task(queued.id)).status == JobStatus.QUEUED
+    assert (await app_services.tasks.get_task(running.id)).status == JobStatus.QUEUED
+
+
+@pytest.mark.asyncio
 async def test_past_job_completes_with_watcher_and_worker(app_services):
     job = await app_services.tasks.create_task("past job", utcnow() - timedelta(seconds=1))
     stop_event, tasks = await _run_scheduler(app_services)

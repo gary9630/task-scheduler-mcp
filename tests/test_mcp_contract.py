@@ -39,10 +39,35 @@ async def test_task_create_status_list_cancel_contract(app_services):
 
     status = await dispatch_tool(app_services, "task.status", {"job_id": created["job_id"]})
 
-    assert set(status) == {"job_id", "status", "attempts", "created_at", "updated_at"}
+    assert set(status) == {
+        "job_id",
+        "description",
+        "scheduled_at",
+        "bucket_start",
+        "status",
+        "attempts",
+        "max_attempts",
+        "idempotency_key",
+        "recurring_job_id",
+        "result",
+        "error",
+        "cancel_requested",
+        "created_at",
+        "updated_at",
+        "lease_expires_at",
+        "enqueued_at",
+        "started_at",
+        "completed_at",
+        "cancelled_at",
+        "dependencies",
+    }
     assert status["job_id"] == created["job_id"]
+    assert status["description"] == "send report"
     assert status["status"] == "pending"
     assert status["attempts"] == 0
+    assert status["result"] is None
+    assert status["error"] is None
+    assert status["dependencies"] == []
 
     listed = await dispatch_tool(app_services, "task.list", {"limit": 200, "offset": 0})
 

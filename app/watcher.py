@@ -12,11 +12,16 @@ async def watcher_loop(
     interval_seconds: float,
     batch_size: int,
     stop_event: asyncio.Event,
+    recovery_seconds: int = 60,
 ) -> None:
     while not stop_event.is_set():
         now = utcnow()
         try:
             await services.recurring.materialize_due(now, limit=batch_size)
+            await services.tasks.reset_expired_inflight_jobs(
+                now,
+                recovery_seconds=recovery_seconds,
+            )
             due_jobs = await services.tasks.claim_due_jobs(now, limit=batch_size)
             for job in due_jobs:
                 await queue.put(job.id)

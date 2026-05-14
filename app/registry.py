@@ -111,17 +111,6 @@ def _task_create_response(job) -> dict[str, Any]:
     }
 
 
-def _task_status_response(job) -> dict[str, Any]:
-    serialized = job_to_dict(job)
-    return {
-        "job_id": serialized["job_id"],
-        "status": serialized["status"],
-        "attempts": serialized["attempts"],
-        "created_at": serialized["created_at"],
-        "updated_at": serialized["updated_at"],
-    }
-
-
 async def handle_task_create(services, arguments: dict[str, Any]) -> dict[str, Any]:
     job = await services.tasks.create_task(
         description=arguments["description"],
@@ -154,7 +143,12 @@ async def handle_task_list(services, arguments: dict[str, Any]) -> dict[str, Any
 
 async def handle_task_status(services, arguments: dict[str, Any]) -> dict[str, Any]:
     job = await services.tasks.get_task(arguments["job_id"])
-    return _task_status_response(job)
+    dependencies = await services.dependencies.list_dependencies(job.id)
+    serialized = job_to_dict(job)
+    serialized["dependencies"] = [
+        dependency_to_dict(dependency) for dependency in dependencies
+    ]
+    return serialized
 
 
 async def handle_task_cancel(services, arguments: dict[str, Any]) -> dict[str, Any]:

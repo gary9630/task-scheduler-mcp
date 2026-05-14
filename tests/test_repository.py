@@ -1,4 +1,5 @@
 import asyncio
+from datetime import timedelta
 
 import pytest
 
@@ -579,3 +580,55 @@ async def test_reset_expired_inflight_jobs_on_startup(job_repo):
     assert reset_running.locked_by is None
     assert reset_running.lease_expires_at is None
     assert (await job_repo.get_job(pending.id)).status == JobStatus.PENDING
+
+
+@pytest.mark.asyncio
+async def test_reset_expired_inflight_jobs_resets_only_expired_queued_and_running(
+    db_pool,
+    job_repo,
+):
+    old_queued = await job_repo.create_job("old queued", DUE_AT)
+    fresh_queued = await job_repo.create_job("fresh queued", DUE_AT)
+    expired_running = await job_repo.create_job("expired running", DUE_AT)
+    fresh_running = await job_repo.create_job("fresh running", DUE_AT)
+    await job_repo.claim_due_jobs(DUE_AT, limit=4)
+    await job_repo.start_job(expired_running.id, worker_id="worker-1", lease_seconds=30)
+    await job_repo.start_job(fresh_running.id, worker_id="worker-1", lease_seconds=30)
+    now = DUE_AT + timedelta(minutes=5)
+
+    await db_pool.execute(
+        """
+        UPDATE jobs
+        SET enqueued_at = CASE
+              WHEN id = $1 THEN $5
+              WHEN id = $2 THEN $6
+              ELSE enqueued_at
+            END,
+            lease_expires_at = CASE
+              WHEN id = $3 THEN $7
+              WHEN id = $4 THEN $8
+              ELSE lease_expires_at
+            END
+        WHERE id = ANY($9::bigint[]);
+        """,
+        old_queued.id,
+        fresh_queued.id,
+        expired_running.id,
+        fresh_running.id,
+        now - timedelta(seconds=31),
+        now - timedelta(seconds=5),
+        now - timedelta(seconds=1),
+        now + timedelta(seconds=30),
+        [old_queued.id, fresh_queued.id, expired_running.id, fresh_running.id],
+    )
+
+    reset_count = await job_repo.reset_expired_inflight_jobs(now, recovery_seconds=30)
+
+    assert reset_count == 2
+    assert (await job_repo.get_job(old_queued.id)).status == JobStatus.PENDING
+    assert (await job_repo.get_job(fresh_queued.id)).status == JobStatus.QUEUED
+    reset_running = await job_repo.get_job(expired_running.id)
+    assert reset_running.status == JobStatus.PENDING
+    assert reset_running.locked_by is None
+    assert reset_running.lease_expires_at is None
+    assert (await job_repo.get_job(fresh_running.id)).status == JobStatus.RUNNING

@@ -298,11 +298,26 @@ class JobRepository:
         rows = await self._pool.fetch(
             """
             WITH due AS (
-              SELECT id
-              FROM jobs
-              WHERE status = 'pending'
-                AND scheduled_at <= $1
-              ORDER BY scheduled_at ASC, id ASC
+              SELECT job.id
+              FROM jobs AS job
+              WHERE job.status = 'pending'
+                AND job.scheduled_at <= $1
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM job_dependencies AS dependency
+                  INNER JOIN jobs AS parent
+                    ON parent.id = dependency.parent_job_id
+                  WHERE dependency.child_job_id = job.id
+                    AND NOT (
+                      (dependency.trigger_status = 'completed' AND parent.status = 'completed')
+                      OR (dependency.trigger_status = 'failed' AND parent.status = 'failed')
+                      OR (
+                        dependency.trigger_status = 'any'
+                        AND parent.status IN ('completed', 'failed')
+                      )
+                    )
+                )
+              ORDER BY job.scheduled_at ASC, job.id ASC
               LIMIT $2
               FOR UPDATE SKIP LOCKED
             )
@@ -332,15 +347,30 @@ class JobRepository:
         now = utcnow()
         row = await self._pool.fetchrow(
             """
-            UPDATE jobs
+            UPDATE jobs AS job
             SET status = 'running',
                 locked_by = $2,
                 lease_expires_at = $3,
                 started_at = $4,
                 updated_at = $4
-            WHERE id = $1
-              AND status = 'queued'
-            RETURNING *;
+            WHERE job.id = $1
+              AND job.status = 'queued'
+              AND NOT EXISTS (
+                SELECT 1
+                FROM job_dependencies AS dependency
+                INNER JOIN jobs AS parent
+                  ON parent.id = dependency.parent_job_id
+                WHERE dependency.child_job_id = job.id
+                  AND NOT (
+                    (dependency.trigger_status = 'completed' AND parent.status = 'completed')
+                    OR (dependency.trigger_status = 'failed' AND parent.status = 'failed')
+                    OR (
+                      dependency.trigger_status = 'any'
+                      AND parent.status IN ('completed', 'failed')
+                    )
+                  )
+              )
+            RETURNING job.*;
             """,
             job_id,
             worker_id,
@@ -461,6 +491,38 @@ class JobRepository:
             WHERE status IN ('queued', 'running');
             """,
             now,
+        )
+        return int(result.rsplit(" ", 1)[-1])
+
+    async def reset_expired_inflight_jobs(self, now=None, recovery_seconds=60) -> int:
+        if not isinstance(recovery_seconds, int) or isinstance(recovery_seconds, bool):
+            raise ValidationError("recovery_seconds must be an integer")
+        if recovery_seconds < 1:
+            raise ValidationError("recovery_seconds must be at least 1")
+        now = _to_utc(now or utcnow())
+        queued_cutoff = now - timedelta(seconds=recovery_seconds)
+        result = await self._pool.execute(
+            """
+            UPDATE jobs
+            SET status = 'pending',
+                locked_by = NULL,
+                lease_expires_at = NULL,
+                enqueued_at = NULL,
+                started_at = NULL,
+                updated_at = $1
+            WHERE (
+                status = 'queued'
+                AND enqueued_at IS NOT NULL
+                AND enqueued_at <= $2
+              )
+              OR (
+                status = 'running'
+                AND lease_expires_at IS NOT NULL
+                AND lease_expires_at <= $1
+              );
+            """,
+            now,
+            queued_cutoff,
         )
         return int(result.rsplit(" ", 1)[-1])
 

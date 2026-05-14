@@ -71,6 +71,7 @@ class TaskService:
             description,
             scheduled_at,
             idempotency_key=idempotency_key,
+            status=JobStatus.BLOCKED if parent_job_ids else JobStatus.PENDING,
         )
         if not inserted:
             return job
@@ -142,6 +143,12 @@ class TaskService:
                 job_id=job.id,
             )
         return jobs
+
+    async def reset_expired_inflight_jobs(self, now=None, recovery_seconds=60) -> int:
+        return await self.job_repo.reset_expired_inflight_jobs(
+            now,
+            recovery_seconds=recovery_seconds,
+        )
 
     async def start_job(self, job_id: int, worker_id: str, lease_seconds: int) -> Job | None:
         job = await self.job_repo.start_job(job_id, worker_id, lease_seconds)
