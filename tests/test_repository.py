@@ -47,6 +47,16 @@ async def test_create_job_trims_idempotency_key(job_repo):
 
 
 @pytest.mark.asyncio
+async def test_create_job_rejects_recurring_idempotency_key_for_one_off_job(job_repo):
+    with pytest.raises(ValidationError, match="recurring"):
+        await job_repo.create_job(
+            "send report",
+            DUE_AT,
+            idempotency_key="recurring:1:2025-01-01T00:00:00Z",
+        )
+
+
+@pytest.mark.asyncio
 async def test_concurrent_create_with_same_idempotency_key_returns_same_job(job_repo):
     jobs = await asyncio.gather(
         *[

@@ -6,7 +6,7 @@ import pytest
 
 from app.errors import ValidationError
 from app.models import JobStatus, RecurringStatus, ScheduleType
-from app.time_utils import parse_datetime_to_utc
+from app.time_utils import bucket_start_for, parse_datetime_to_utc
 
 
 NOW = parse_datetime_to_utc("2025-01-01T00:00:00Z")
@@ -261,6 +261,53 @@ async def test_materialize_due_is_idempotent_for_same_occurrence(recurring_servi
     assert first[0].id == second[0].id
     assert first[0].idempotency_key == "recurring:1:2025-01-01T00:05:00Z"
     assert listed == first
+
+
+@pytest.mark.asyncio
+async def test_materialize_due_rejects_conflicting_recurring_idempotency_key(
+    recurring_service,
+    db_pool,
+):
+    recurring = await recurring_service.create_recurring(
+        "send digest",
+        ScheduleType.CRON,
+        "*/5 * * * *",
+        "UTC",
+        NOW,
+        overlap_policy="allow",
+    )
+    now = parse_datetime_to_utc("2025-01-01T00:01:00Z")
+
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO jobs (
+              description,
+              scheduled_at,
+              bucket_start,
+              status,
+              attempts,
+              max_attempts,
+              idempotency_key,
+              created_at,
+              updated_at
+            )
+            VALUES ($1, $2, $3, 'pending', 0, 3, $4, $5, $5);
+            """,
+            "hijack",
+            FIVE_AFTER,
+            bucket_start_for(FIVE_AFTER),
+            "recurring:1:2025-01-01T00:05:00Z",
+            now,
+        )
+
+    with pytest.raises(ValidationError):
+        await recurring_service.materialize_due(FIVE_AFTER)
+    refreshed = await recurring_service.recurring_repo.get_recurring_job(recurring.id)
+    listed = await recurring_service.recurring_repo.list_occurrences(recurring.id)
+
+    assert refreshed.next_run_at == FIVE_AFTER
+    assert listed == []
 
 
 @pytest.mark.asyncio

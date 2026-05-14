@@ -88,6 +88,7 @@ class JobRepository:
         now = utcnow()
         executor = conn or self._pool
         recurring_job_id = await self._validate_recurring_job_id(recurring_job_id, executor)
+        self._validate_recurring_idempotency_key(idempotency_key, recurring_job_id, scheduled_at)
         try:
             row = await executor.fetchrow(
                 """
@@ -119,7 +120,14 @@ class JobRepository:
             )
         except asyncpg.ForeignKeyViolationError as exc:
             raise ValidationError("recurring_job_id does not reference an existing recurring job") from exc
-        return _row_to_job(row)
+        job = _row_to_job(row)
+        self._validate_recurring_idempotency_result(
+            job,
+            description,
+            scheduled_at,
+            recurring_job_id,
+        )
+        return job
 
     async def list_jobs(
         self,
@@ -387,6 +395,48 @@ class JobRepository:
             raise ValidationError("idempotency_key must be 128 characters or fewer")
         return idempotency_key
 
+    @staticmethod
+    def _is_recurring_idempotency_key(idempotency_key: str | None) -> bool:
+        return idempotency_key is not None and idempotency_key.startswith("recurring:")
+
+    @staticmethod
+    def _expected_recurring_idempotency_key(recurring_job_id: int, scheduled_at: datetime) -> str:
+        scheduled_at = _to_utc(scheduled_at).replace(microsecond=0)
+        timestamp = scheduled_at.isoformat().replace("+00:00", "Z")
+        return f"recurring:{recurring_job_id}:{timestamp}"
+
+    @classmethod
+    def _validate_recurring_idempotency_key(
+        cls,
+        idempotency_key: str | None,
+        recurring_job_id: int | None,
+        scheduled_at: datetime,
+    ) -> None:
+        if not cls._is_recurring_idempotency_key(idempotency_key):
+            return
+        if recurring_job_id is None:
+            raise ValidationError("recurring idempotency_key is reserved for recurring jobs")
+        expected_key = cls._expected_recurring_idempotency_key(recurring_job_id, scheduled_at)
+        if idempotency_key != expected_key:
+            raise ValidationError("recurring idempotency_key does not match the occurrence")
+
+    @classmethod
+    def _validate_recurring_idempotency_result(
+        cls,
+        job: Job,
+        description: str,
+        scheduled_at: datetime,
+        recurring_job_id: int | None,
+    ) -> None:
+        if not cls._is_recurring_idempotency_key(job.idempotency_key):
+            return
+        if (
+            job.description != description
+            or _to_utc(job.scheduled_at) != scheduled_at
+            or job.recurring_job_id != recurring_job_id
+        ):
+            raise ValidationError("recurring idempotency_key conflicts with a different job")
+
     async def _validate_recurring_job_id(
         self,
         recurring_job_id: int | None,
@@ -579,19 +629,28 @@ class RecurringRepository:
         limit: int,
         conn=None,
     ) -> list[RecurringJob]:
+        """Return due recurring jobs.
+
+        Passing an active transaction connection keeps selected rows locked for the caller's
+        materialize-and-advance work. The no-connection form is a public compatibility
+        snapshot helper; its internal transaction ends before rows are returned.
+        """
         if limit < 0:
             raise ValidationError("limit must be non-negative")
         if conn is None:
             async with self._pool.acquire() as acquired_conn:
                 async with acquired_conn.transaction():
-                    return await self.claim_due_recurring_jobs(
+                    return await self._select_due_recurring_jobs(
                         now,
                         limit,
-                        conn=acquired_conn,
+                        acquired_conn,
                     )
         is_in_transaction = getattr(conn, "is_in_transaction", None)
         if not callable(is_in_transaction) or not is_in_transaction():
             raise ValidationError("claim_due_recurring_jobs requires an active transaction")
+        return await self._select_due_recurring_jobs(now, limit, conn)
+
+    async def _select_due_recurring_jobs(self, now, limit: int, conn) -> list[RecurringJob]:
         now = _to_utc(now)
         rows = await conn.fetch(
             """
