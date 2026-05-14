@@ -895,14 +895,20 @@ class RecurringRepository:
         executor = conn or self._pool
         row = await executor.fetchrow(
             f"""
+            WITH existing AS (
+              SELECT status
+              FROM recurring_jobs
+              WHERE id = $1
+                {status_filter}
+              FOR UPDATE
+            )
             UPDATE recurring_jobs
             SET status = $2,
                 next_run_at = COALESCE($3, next_run_at),
                 updated_at = $4
-            WHERE id = $1
-              AND status <> $2
-              {status_filter}
-            RETURNING *;
+            FROM existing
+            WHERE recurring_jobs.id = $1
+            RETURNING recurring_jobs.*, existing.status AS previous_status;
             """,
             *args,
         )
@@ -911,7 +917,7 @@ class RecurringRepository:
             if refreshed is None:
                 raise NotFoundError(f"Recurring job {recurring_job_id} was not found")
             return refreshed, False
-        return _row_to_recurring_job(row), True
+        return _row_to_recurring_job(row), row["previous_status"] != status.value
 
     async def cancel_recurring_job(
         self,
@@ -945,13 +951,19 @@ class RecurringRepository:
         executor = conn or self._pool
         row = await executor.fetchrow(
             """
+            WITH existing AS (
+              SELECT status
+              FROM recurring_jobs
+              WHERE id = $1
+              FOR UPDATE
+            )
             UPDATE recurring_jobs
             SET status = 'cancelled',
                 last_materialized_at = $2,
                 updated_at = $3
-            WHERE id = $1
-              AND status <> 'cancelled'
-            RETURNING *;
+            FROM existing
+            WHERE recurring_jobs.id = $1
+            RETURNING recurring_jobs.*, existing.status AS previous_status;
             """,
             recurring_job_id,
             last_materialized_at,
@@ -962,7 +974,7 @@ class RecurringRepository:
             if refreshed is None:
                 raise NotFoundError(f"Recurring job {recurring_job_id} was not found")
             return refreshed, False
-        return _row_to_recurring_job(row), True
+        return _row_to_recurring_job(row), row["previous_status"] != RecurringStatus.CANCELLED.value
 
     async def claim_due_recurring_jobs(
         self,

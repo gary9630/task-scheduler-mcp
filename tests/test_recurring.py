@@ -198,6 +198,65 @@ async def test_recurring_status_with_change_reports_only_real_transitions(recurr
 
 
 @pytest.mark.asyncio
+async def test_same_status_recurring_update_preserves_next_run_metadata(recurring_service):
+    recurring = await recurring_service.create_recurring(
+        "send digest",
+        ScheduleType.CRON,
+        "*/5 * * * *",
+        "UTC",
+        NOW,
+    )
+
+    updated, changed = await recurring_service.recurring_repo.update_recurring_status_with_change(
+        recurring.id,
+        RecurringStatus.ACTIVE,
+        next_run_at=TEN_AFTER,
+    )
+    public_updated = await recurring_service.recurring_repo.update_recurring_status(
+        recurring.id,
+        RecurringStatus.ACTIVE,
+        next_run_at=ONE_HOUR,
+    )
+
+    assert updated.status == RecurringStatus.ACTIVE
+    assert updated.next_run_at == TEN_AFTER
+    assert changed is False
+    assert public_updated.status == RecurringStatus.ACTIVE
+    assert public_updated.next_run_at == ONE_HOUR
+
+
+@pytest.mark.asyncio
+async def test_cancelled_recurring_update_preserves_last_materialized_metadata(recurring_service):
+    recurring = await recurring_service.create_recurring(
+        "send digest",
+        ScheduleType.CRON,
+        "*/5 * * * *",
+        "UTC",
+        NOW,
+    )
+    cancelled, cancel_changed = await recurring_service.recurring_repo.cancel_recurring_job_with_change(
+        recurring.id
+    )
+
+    updated, changed = await recurring_service.recurring_repo.cancel_recurring_job_with_change(
+        recurring.id,
+        last_materialized_at=TEN_AFTER,
+    )
+    public_updated = await recurring_service.recurring_repo.cancel_recurring_job(
+        recurring.id,
+        last_materialized_at=ONE_HOUR,
+    )
+
+    assert cancelled.status == RecurringStatus.CANCELLED
+    assert cancel_changed is True
+    assert updated.status == RecurringStatus.CANCELLED
+    assert updated.last_materialized_at == TEN_AFTER
+    assert changed is False
+    assert public_updated.status == RecurringStatus.CANCELLED
+    assert public_updated.last_materialized_at == ONE_HOUR
+
+
+@pytest.mark.asyncio
 async def test_pause_resume_do_not_reactivate_cancelled_recurring_job(recurring_service):
     recurring = await recurring_service.create_recurring(
         "send digest",
