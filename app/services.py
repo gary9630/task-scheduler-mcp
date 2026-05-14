@@ -43,7 +43,12 @@ class RecurringService:
         overlap_policy = self._validate_overlap_policy(overlap_policy)
         schedule_expr = self._validate_schedule_expr(schedule_expr)
         if schedule_type == ScheduleType.RRULE:
-            schedule_expr = self._normalize_rrule_expr(schedule_expr, now, timezone_info)
+            schedule_expr = self._normalize_rrule_expr(
+                schedule_expr,
+                now,
+                timezone_name,
+                timezone_info,
+            )
         next_run_at = self._next_run_at(schedule_type, schedule_expr, timezone_info, now)
 
         return await self.recurring_repo.create_recurring_job(
@@ -110,6 +115,7 @@ class RecurringService:
             )
 
             for recurring in recurring_jobs:
+                occurrence = None
                 skip_overlap = (
                     recurring.overlap_policy == OverlapPolicy.SKIP
                     and await self.recurring_repo.has_non_terminal_occurrence(
@@ -130,18 +136,23 @@ class RecurringService:
                     )
                     occurrences.append(occurrence)
 
+                materialized_at = occurrence.scheduled_at if occurrence is not None else None
                 next_run_at = self._next_after_materialization(
                     recurring,
                     now_utc,
                     advance_from_now=skip_overlap or skip_misfire,
                 )
                 if next_run_at is None:
-                    await self.recurring_repo.cancel_recurring_job(recurring.id, conn=conn)
+                    await self.recurring_repo.cancel_recurring_job(
+                        recurring.id,
+                        conn=conn,
+                        last_materialized_at=materialized_at,
+                    )
                 else:
                     await self.recurring_repo.advance_next_run(
                         recurring.id,
                         next_run_at,
-                        now_utc,
+                        materialized_at,
                         conn=conn,
                     )
 
@@ -195,7 +206,7 @@ class RecurringService:
         if schedule_type == ScheduleType.CRON:
             return self._next_cron_run(schedule_expr, now_local)
         if schedule_type == ScheduleType.RRULE:
-            return self._next_rrule_run(schedule_expr, now_local)
+            return self._next_rrule_run(schedule_expr, now_local, timezone_info)
         raise ValidationError("schedule_type is invalid")
 
     @staticmethod
@@ -208,10 +219,19 @@ class RecurringService:
         return RecurringService._to_utc(next_run)
 
     @staticmethod
-    def _next_rrule_run(schedule_expr: str, now_local: datetime) -> datetime | None:
+    def _next_rrule_run(
+        schedule_expr: str,
+        now_local: datetime,
+        timezone_info: ZoneInfo,
+    ) -> datetime | None:
         try:
             if RecurringService._rrule_has_dtstart(schedule_expr):
-                rule = rrulestr(schedule_expr)
+                rule = rrulestr(
+                    RecurringService._apply_timezone_to_floating_dtstart(
+                        schedule_expr,
+                        RecurringService._timezone_key(timezone_info),
+                    )
+                )
             else:
                 rule = rrulestr(schedule_expr, dtstart=now_local)
             next_run = rule.after(now_local, inc=False)
@@ -219,22 +239,49 @@ class RecurringService:
             raise ValidationError("schedule_expr is not a valid RRULE") from exc
         if next_run is None:
             return None
+        if next_run.tzinfo is None:
+            next_run = next_run.replace(tzinfo=timezone_info)
         return RecurringService._to_utc(next_run)
 
     @staticmethod
-    def _normalize_rrule_expr(schedule_expr: str, now, timezone_info: ZoneInfo) -> str:
+    def _normalize_rrule_expr(
+        schedule_expr: str,
+        now,
+        timezone_name: str,
+        timezone_info: ZoneInfo,
+    ) -> str:
         if RecurringService._rrule_has_dtstart(schedule_expr):
-            return schedule_expr
+            return RecurringService._apply_timezone_to_floating_dtstart(
+                schedule_expr,
+                timezone_name,
+            )
         now_local = RecurringService._to_utc(now).astimezone(timezone_info)
-        first_run = RecurringService._next_rrule_run(schedule_expr, now_local)
+        first_run = RecurringService._first_rrule_run_local(schedule_expr, now_local, timezone_info)
         if first_run is None:
             raise ValidationError("schedule_expr has no future occurrences")
-        dtstart = first_run.strftime("%Y%m%dT%H%M%SZ")
+        dtstart = first_run.strftime("%Y%m%dT%H%M%S")
         if schedule_expr.upper().startswith("RRULE:"):
             rrule = schedule_expr
         else:
             rrule = f"RRULE:{schedule_expr}"
-        return f"DTSTART:{dtstart}\n{rrule}"
+        return f"DTSTART;TZID={timezone_name}:{dtstart}\n{rrule}"
+
+    @staticmethod
+    def _first_rrule_run_local(
+        schedule_expr: str,
+        now_local: datetime,
+        timezone_info: ZoneInfo,
+    ) -> datetime | None:
+        try:
+            rule = rrulestr(schedule_expr, dtstart=now_local)
+            first_run = rule.after(now_local, inc=False)
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise ValidationError("schedule_expr is not a valid RRULE") from exc
+        if first_run is None:
+            return None
+        if first_run.tzinfo is None:
+            return first_run.replace(tzinfo=timezone_info)
+        return first_run.astimezone(timezone_info)
 
     @staticmethod
     def _rrule_has_dtstart(schedule_expr: str) -> bool:
@@ -242,6 +289,23 @@ class RecurringService:
             line.strip().upper().startswith("DTSTART")
             for line in schedule_expr.splitlines()
         )
+
+    @staticmethod
+    def _apply_timezone_to_floating_dtstart(schedule_expr: str, timezone_name: str) -> str:
+        lines = schedule_expr.splitlines()
+        normalized = []
+        for line in lines:
+            stripped = line.strip()
+            upper = stripped.upper()
+            if upper.startswith("DTSTART:") and not stripped.endswith("Z"):
+                normalized.append(f"DTSTART;TZID={timezone_name}:{stripped.split(':', 1)[1]}")
+            else:
+                normalized.append(line)
+        return "\n".join(normalized)
+
+    @staticmethod
+    def _timezone_key(timezone_info: ZoneInfo) -> str:
+        return getattr(timezone_info, "key", "UTC")
 
     @staticmethod
     def _validate_timezone(timezone_name: str) -> ZoneInfo:

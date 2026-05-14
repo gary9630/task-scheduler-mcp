@@ -539,12 +539,39 @@ class RecurringRepository:
             return refreshed
         return _row_to_recurring_job(row)
 
-    async def cancel_recurring_job(self, recurring_job_id: int, conn=None) -> RecurringJob:
-        return await self.update_recurring_status(
+    async def cancel_recurring_job(
+        self,
+        recurring_job_id: int,
+        conn=None,
+        last_materialized_at=None,
+    ) -> RecurringJob:
+        if last_materialized_at is None:
+            return await self.update_recurring_status(
+                recurring_job_id,
+                RecurringStatus.CANCELLED,
+                conn=conn,
+            )
+
+        recurring_job_id = self._validate_recurring_job_id(recurring_job_id)
+        last_materialized_at = _to_utc(last_materialized_at)
+        now = utcnow()
+        executor = conn or self._pool
+        row = await executor.fetchrow(
+            """
+            UPDATE recurring_jobs
+            SET status = 'cancelled',
+                last_materialized_at = $2,
+                updated_at = $3
+            WHERE id = $1
+            RETURNING *;
+            """,
             recurring_job_id,
-            RecurringStatus.CANCELLED,
-            conn=conn,
+            last_materialized_at,
+            now,
         )
+        if row is None:
+            raise NotFoundError(f"Recurring job {recurring_job_id} was not found")
+        return _row_to_recurring_job(row)
 
     async def claim_due_recurring_jobs(
         self,
@@ -577,25 +604,28 @@ class RecurringRepository:
         self,
         recurring_job_id: int,
         next_run_at,
-        materialized_at,
+        materialized_at=None,
         conn=None,
     ) -> RecurringJob:
         recurring_job_id = self._validate_recurring_job_id(recurring_job_id)
         next_run_at = self._validate_next_run_at(next_run_at)
-        materialized_at = _to_utc(materialized_at)
+        if materialized_at is not None:
+            materialized_at = _to_utc(materialized_at)
+        now = utcnow()
         executor = conn or self._pool
         row = await executor.fetchrow(
             """
             UPDATE recurring_jobs
             SET next_run_at = $2,
-                last_materialized_at = $3,
-                updated_at = $3
+                last_materialized_at = COALESCE($3, last_materialized_at),
+                updated_at = $4
             WHERE id = $1
             RETURNING *;
             """,
             recurring_job_id,
             next_run_at,
             materialized_at,
+            now,
         )
         if row is None:
             raise NotFoundError(f"Recurring job {recurring_job_id} was not found")

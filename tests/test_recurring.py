@@ -1,5 +1,6 @@
 import asyncio
 from datetime import timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -45,9 +46,58 @@ async def test_create_rrule_recurring_job_computes_next_run(recurring_service):
     )
 
     assert recurring.schedule_type == ScheduleType.RRULE
-    assert "DTSTART:" in recurring.schedule_expr
+    assert "DTSTART;TZID=UTC:20250102T000000" in recurring.schedule_expr
     assert "RRULE:FREQ=DAILY;COUNT=3" in recurring.schedule_expr
     assert recurring.next_run_at == parse_datetime_to_utc("2025-01-02T00:00:00Z")
+
+
+@pytest.mark.asyncio
+async def test_rrule_preserves_local_time_across_dst(recurring_service):
+    new_york = ZoneInfo("America/New_York")
+    recurring = await recurring_service.create_recurring(
+        "send morning digest",
+        ScheduleType.RRULE,
+        "FREQ=DAILY;BYHOUR=9;BYMINUTE=0;COUNT=3",
+        "America/New_York",
+        parse_datetime_to_utc("2025-03-07T15:00:00Z"),
+        overlap_policy="allow",
+    )
+
+    first = await recurring_service.materialize_due(parse_datetime_to_utc("2025-03-08T14:00:00Z"))
+    second = await recurring_service.materialize_due(parse_datetime_to_utc("2025-03-09T13:00:00Z"))
+    third = await recurring_service.materialize_due(parse_datetime_to_utc("2025-03-10T13:00:00Z"))
+    refreshed = await recurring_service.recurring_repo.get_recurring_job(recurring.id)
+    occurrences = [first[0], second[0], third[0]]
+
+    assert "DTSTART;TZID=America/New_York:20250308T090000" in recurring.schedule_expr
+    assert [job.scheduled_at.astimezone(new_york).hour for job in occurrences] == [9, 9, 9]
+    assert [job.scheduled_at for job in occurrences] == [
+        parse_datetime_to_utc("2025-03-08T14:00:00Z"),
+        parse_datetime_to_utc("2025-03-09T13:00:00Z"),
+        parse_datetime_to_utc("2025-03-10T13:00:00Z"),
+    ]
+    assert refreshed.status == RecurringStatus.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_rrule_floating_dtstart_uses_supplied_timezone(recurring_service):
+    recurring = await recurring_service.create_recurring(
+        "send morning digest",
+        ScheduleType.RRULE,
+        "DTSTART:20250308T090000\nRRULE:FREQ=DAILY;COUNT=2",
+        "America/New_York",
+        parse_datetime_to_utc("2025-03-07T15:00:00Z"),
+        overlap_policy="allow",
+    )
+
+    first = await recurring_service.materialize_due(parse_datetime_to_utc("2025-03-08T14:00:00Z"))
+    second = await recurring_service.materialize_due(parse_datetime_to_utc("2025-03-09T13:00:00Z"))
+
+    assert "DTSTART;TZID=America/New_York:20250308T090000" in recurring.schedule_expr
+    assert [first[0].scheduled_at, second[0].scheduled_at] == [
+        parse_datetime_to_utc("2025-03-08T14:00:00Z"),
+        parse_datetime_to_utc("2025-03-09T13:00:00Z"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -153,6 +203,7 @@ async def test_skip_misfire_advances_without_creating_missed_occurrence(recurrin
     assert occurrences == []
     assert listed == []
     assert refreshed.next_run_at > NOW
+    assert refreshed.last_materialized_at is None
 
 
 @pytest.mark.asyncio
@@ -176,6 +227,7 @@ async def test_finite_rrule_cancels_after_last_occurrence(recurring_service):
     assert len(second) == 1
     assert third == []
     assert refreshed.status == RecurringStatus.CANCELLED
+    assert refreshed.last_materialized_at == second[0].scheduled_at
     assert [job.id for job in listed] == [first[0].id, second[0].id]
 
 
@@ -218,6 +270,7 @@ async def test_skip_overlap_advances_without_creating_occurrence(recurring_servi
     assert len(first_occurrences) == 1
     assert second_occurrences == []
     assert refreshed.next_run_at == parse_datetime_to_utc("2025-01-01T00:15:00Z")
+    assert refreshed.last_materialized_at == first_occurrences[0].scheduled_at
     assert listed == first_occurrences
 
 
