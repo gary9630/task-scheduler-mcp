@@ -16,9 +16,28 @@ export SCHEDULER_DATABASE_URL=postgresql://scheduler:scheduler@localhost:54329/s
 export TEST_DATABASE_URL=postgresql://scheduler:scheduler@localhost:54329/scheduler_test
 ```
 
-At the Task 1 bootstrap stage, `docker-compose.yml` creates the `scheduler`
-database only. The `scheduler_test` database is either created manually for local
-test runs or by later test/bootstrap work.
+`docker-compose.yml` creates the `scheduler` database by default. Use
+`make db-init-test` to create the `scheduler_test` database used by the test
+suite.
+
+## Make Shortcuts
+
+Routine commands are available through `make`:
+
+```bash
+make install       # create .venv and install requirements
+make db-init-test  # start PostgreSQL and create scheduler_test if missing
+make run           # run the stdio MCP server
+make inspector     # launch MCP Inspector
+make check         # compile, test, and run a server smoke check
+```
+
+Run `make help` for the full list. Override defaults by passing variables, for
+example:
+
+```bash
+make test TEST_DATABASE_URL=postgresql://scheduler:scheduler@127.0.0.1:54329/scheduler_test
+```
 
 ## Run
 
