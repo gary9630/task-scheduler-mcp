@@ -7,13 +7,108 @@ from dateutil.rrule import rrulestr
 from app.errors import NotFoundError, ValidationError
 from app.models import (
     Job,
+    JobDependency,
+    JobStatus,
     MisfirePolicy,
     OverlapPolicy,
     RecurringJob,
     RecurringStatus,
     ScheduleType,
+    TriggerStatus,
 )
-from app.repository import JobRepository, RecurringRepository
+from app.repository import DependencyRepository, JobRepository, RecurringRepository
+
+
+TERMINAL_JOB_STATUSES = {
+    JobStatus.COMPLETED,
+    JobStatus.FAILED,
+    JobStatus.CANCELLED,
+}
+
+
+class DependencyService:
+    def __init__(
+        self,
+        dependency_repo: DependencyRepository,
+        job_repo: JobRepository,
+    ):
+        self.dependency_repo = dependency_repo
+        self.job_repo = job_repo
+
+    async def create_dependency(
+        self,
+        parent_job_id: int,
+        child_job_id: int,
+        trigger_status="completed",
+    ) -> JobDependency:
+        trigger_status = self._validate_trigger_status(trigger_status)
+        if parent_job_id == child_job_id:
+            raise ValidationError("job cannot depend on itself")
+
+        parent = await self._get_existing_job(parent_job_id)
+        child = await self._get_existing_job(child_job_id)
+        if await self.dependency_repo.has_path(child.id, parent.id):
+            raise ValidationError("dependency cycle would be created")
+
+        dependency = await self.dependency_repo.create_dependency(
+            parent.id,
+            child.id,
+            trigger_status,
+        )
+        if child.status not in TERMINAL_JOB_STATUSES:
+            if await self._all_parent_dependencies_satisfied(child.id):
+                await self.dependency_repo.unblock_child_if_blocked(child.id)
+            else:
+                await self.dependency_repo.block_child_if_non_terminal(child.id)
+        return dependency
+
+    async def list_dependencies(self, job_id: int) -> list[JobDependency]:
+        await self._get_existing_job(job_id)
+        return await self.dependency_repo.list_for_job(job_id)
+
+    async def unblock_satisfied_children(self, parent_job_id: int) -> list[Job]:
+        await self._get_existing_job(parent_job_id)
+        dependencies = await self.dependency_repo.children_for_parent(parent_job_id)
+        unblocked = []
+        for dependency in dependencies:
+            child = await self.job_repo.get_job(dependency.child_job_id)
+            if child is None or child.status in TERMINAL_JOB_STATUSES:
+                continue
+            all_dependencies_satisfied = await self._all_parent_dependencies_satisfied(child.id)
+            if child.status == JobStatus.BLOCKED and all_dependencies_satisfied:
+                updated = await self.dependency_repo.unblock_child_if_blocked(child.id)
+                if updated is not None:
+                    unblocked.append(updated)
+        return unblocked
+
+    async def _all_parent_dependencies_satisfied(self, child_job_id: int) -> bool:
+        dependencies = await self.dependency_repo.parents_for_child(child_job_id)
+        for dependency in dependencies:
+            parent = await self.job_repo.get_job(dependency.parent_job_id)
+            if parent is None or not self._dependency_is_satisfied(parent, dependency):
+                return False
+        return True
+
+    @staticmethod
+    def _dependency_is_satisfied(parent: Job, dependency: JobDependency) -> bool:
+        if dependency.trigger_status == TriggerStatus.COMPLETED:
+            return parent.status == JobStatus.COMPLETED
+        if dependency.trigger_status == TriggerStatus.FAILED:
+            return parent.status == JobStatus.FAILED
+        return parent.status in {JobStatus.COMPLETED, JobStatus.FAILED}
+
+    async def _get_existing_job(self, job_id: int) -> Job:
+        job = await self.job_repo.get_job(job_id)
+        if job is None:
+            raise NotFoundError(f"Job {job_id} was not found")
+        return job
+
+    @staticmethod
+    def _validate_trigger_status(trigger_status) -> TriggerStatus:
+        try:
+            return TriggerStatus(trigger_status)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("trigger_status is invalid") from exc
 
 
 class RecurringService:

@@ -1,0 +1,98 @@
+import pytest
+
+from app.errors import ValidationError
+from app.models import JobStatus, TriggerStatus
+from app.time_utils import parse_datetime_to_utc
+
+
+DUE_AT = parse_datetime_to_utc("2025-01-01T00:00:00Z")
+
+
+async def _finish_as_completed(job_repo, job_id: int):
+    await job_repo.claim_due_jobs(DUE_AT)
+    running = await job_repo.start_job(job_id, worker_id="worker-1", lease_seconds=30)
+    return await job_repo.complete_job(running.id, result="ok")
+
+
+async def _finish_as_failed(job_repo, job_id: int):
+    await job_repo.claim_due_jobs(DUE_AT)
+    running = await job_repo.start_job(job_id, worker_id="worker-1", lease_seconds=30)
+    return await job_repo.fail_or_retry_job(running.id, error="boom")
+
+
+@pytest.mark.asyncio
+async def test_create_dependency_blocks_child(job_repo, dependency_service):
+    parent = await job_repo.create_job("parent", DUE_AT)
+    child = await job_repo.create_job("child", DUE_AT)
+
+    dependency = await dependency_service.create_dependency(parent.id, child.id)
+    refreshed_child = await job_repo.get_job(child.id)
+    claimed = await job_repo.claim_due_jobs(DUE_AT)
+
+    assert dependency.parent_job_id == parent.id
+    assert dependency.child_job_id == child.id
+    assert dependency.trigger_status == TriggerStatus.COMPLETED
+    assert refreshed_child.status == JobStatus.BLOCKED
+    assert [job.id for job in claimed] == [parent.id]
+
+
+@pytest.mark.asyncio
+async def test_dependency_cycle_is_rejected(job_repo, dependency_service):
+    parent = await job_repo.create_job("parent", DUE_AT)
+    child = await job_repo.create_job("child", DUE_AT)
+
+    await dependency_service.create_dependency(parent.id, child.id)
+
+    with pytest.raises(ValidationError, match="cycle"):
+        await dependency_service.create_dependency(child.id, parent.id)
+
+
+@pytest.mark.asyncio
+async def test_child_unblocks_when_parent_completed(job_repo, dependency_service):
+    parent = await job_repo.create_job("parent", DUE_AT)
+    child = await job_repo.create_job("child", DUE_AT)
+    await dependency_service.create_dependency(parent.id, child.id)
+
+    await _finish_as_completed(job_repo, parent.id)
+    unblocked = await dependency_service.unblock_satisfied_children(parent.id)
+    refreshed_child = await job_repo.get_job(child.id)
+
+    assert [job.id for job in unblocked] == [child.id]
+    assert refreshed_child.status == JobStatus.PENDING
+
+
+@pytest.mark.asyncio
+async def test_failed_trigger_unblocks_on_failed_parent(job_repo, dependency_service):
+    parent = await job_repo.create_job("parent", DUE_AT, max_attempts=1)
+    child = await job_repo.create_job("child", DUE_AT)
+    await dependency_service.create_dependency(parent.id, child.id, trigger_status="failed")
+
+    await _finish_as_failed(job_repo, parent.id)
+    unblocked = await dependency_service.unblock_satisfied_children(parent.id)
+    refreshed_child = await job_repo.get_job(child.id)
+
+    assert [job.id for job in unblocked] == [child.id]
+    assert refreshed_child.status == JobStatus.PENDING
+
+
+@pytest.mark.asyncio
+async def test_dependency_list_returns_edges(job_repo, dependency_service):
+    first_parent = await job_repo.create_job("first parent", DUE_AT)
+    second_parent = await job_repo.create_job("second parent", DUE_AT)
+    child = await job_repo.create_job("child", DUE_AT)
+    grandchild = await job_repo.create_job("grandchild", DUE_AT)
+    first_edge = await dependency_service.create_dependency(first_parent.id, child.id)
+    second_edge = await dependency_service.create_dependency(
+        second_parent.id,
+        child.id,
+        trigger_status=TriggerStatus.FAILED,
+    )
+    child_edge = await dependency_service.create_dependency(child.id, grandchild.id)
+
+    dependencies = await dependency_service.list_dependencies(child.id)
+
+    assert [dependency.id for dependency in dependencies] == [
+        first_edge.id,
+        second_edge.id,
+        child_edge.id,
+    ]

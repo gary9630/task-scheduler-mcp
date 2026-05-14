@@ -39,3 +39,11 @@ async def recurring_service(db_pool, job_repo):
     from app.services import RecurringService
 
     return RecurringService(RecurringRepository(db_pool), job_repo)
+
+
+@pytest_asyncio.fixture
+async def dependency_service(db_pool, job_repo):
+    from app.repository import DependencyRepository
+    from app.services import DependencyService
+
+    return DependencyService(DependencyRepository(db_pool), job_repo)

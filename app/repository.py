@@ -8,12 +8,14 @@ import asyncpg
 from app.errors import NotFoundError, ValidationError
 from app.models import (
     Job,
+    JobDependency,
     JobStatus,
     MisfirePolicy,
     OverlapPolicy,
     RecurringJob,
     RecurringStatus,
     ScheduleType,
+    TriggerStatus,
 )
 from app.time_utils import bucket_start_for, utcnow
 
@@ -63,6 +65,16 @@ def _row_to_recurring_job(row: Any) -> RecurringJob:
         created_at=row["created_at"],
         updated_at=row["updated_at"],
         last_materialized_at=row["last_materialized_at"],
+    )
+
+
+def _row_to_job_dependency(row: Any) -> JobDependency:
+    return JobDependency(
+        id=row["id"],
+        parent_job_id=row["parent_job_id"],
+        child_job_id=row["child_job_id"],
+        trigger_status=TriggerStatus(row["trigger_status"]),
+        created_at=row["created_at"],
     )
 
 
@@ -477,6 +489,174 @@ class JobRepository:
         if not worker_id:
             raise ValidationError("worker_id is required")
         return worker_id
+
+
+class DependencyRepository:
+    def __init__(self, pool: asyncpg.Pool):
+        self._pool = pool
+
+    async def create_dependency(
+        self,
+        parent_job_id: int,
+        child_job_id: int,
+        trigger_status: TriggerStatus,
+    ) -> JobDependency:
+        parent_job_id = self._validate_job_id(parent_job_id, "parent_job_id")
+        child_job_id = self._validate_job_id(child_job_id, "child_job_id")
+        trigger_status = self._validate_trigger_status(trigger_status)
+        now = utcnow()
+        try:
+            row = await self._pool.fetchrow(
+                """
+                INSERT INTO job_dependencies (
+                  parent_job_id,
+                  child_job_id,
+                  trigger_status,
+                  created_at
+                )
+                VALUES ($1, $2, $3, $4)
+                RETURNING *;
+                """,
+                parent_job_id,
+                child_job_id,
+                trigger_status.value,
+                now,
+            )
+        except asyncpg.UniqueViolationError as exc:
+            raise ValidationError("dependency already exists") from exc
+        except asyncpg.CheckViolationError as exc:
+            raise ValidationError("dependency cannot reference the same job") from exc
+        except asyncpg.ForeignKeyViolationError as exc:
+            raise ValidationError("dependency references a missing job") from exc
+        return _row_to_job_dependency(row)
+
+    async def list_for_job(self, job_id: int) -> list[JobDependency]:
+        job_id = self._validate_job_id(job_id, "job_id")
+        rows = await self._pool.fetch(
+            """
+            SELECT *
+            FROM job_dependencies
+            WHERE parent_job_id = $1
+               OR child_job_id = $1
+            ORDER BY id ASC;
+            """,
+            job_id,
+        )
+        return [_row_to_job_dependency(row) for row in rows]
+
+    async def parents_for_child(self, child_job_id: int) -> list[JobDependency]:
+        child_job_id = self._validate_job_id(child_job_id, "child_job_id")
+        rows = await self._pool.fetch(
+            """
+            SELECT *
+            FROM job_dependencies
+            WHERE child_job_id = $1
+            ORDER BY id ASC;
+            """,
+            child_job_id,
+        )
+        return [_row_to_job_dependency(row) for row in rows]
+
+    async def children_for_parent(self, parent_job_id: int) -> list[JobDependency]:
+        parent_job_id = self._validate_job_id(parent_job_id, "parent_job_id")
+        rows = await self._pool.fetch(
+            """
+            SELECT *
+            FROM job_dependencies
+            WHERE parent_job_id = $1
+            ORDER BY id ASC;
+            """,
+            parent_job_id,
+        )
+        return [_row_to_job_dependency(row) for row in rows]
+
+    async def has_path(self, start_job_id: int, target_job_id: int) -> bool:
+        start_job_id = self._validate_job_id(start_job_id, "start_job_id")
+        target_job_id = self._validate_job_id(target_job_id, "target_job_id")
+        return await self._pool.fetchval(
+            """
+            WITH RECURSIVE dependency_path(child_job_id) AS (
+              SELECT child_job_id
+              FROM job_dependencies
+              WHERE parent_job_id = $1
+
+              UNION
+
+              SELECT dependency.child_job_id
+              FROM job_dependencies dependency
+              INNER JOIN dependency_path path
+                ON dependency.parent_job_id = path.child_job_id
+            )
+            SELECT EXISTS (
+              SELECT 1
+              FROM dependency_path
+              WHERE child_job_id = $2
+            );
+            """,
+            start_job_id,
+            target_job_id,
+        )
+
+    async def block_child_if_non_terminal(self, child_job_id: int) -> Job | None:
+        child_job_id = self._validate_job_id(child_job_id, "child_job_id")
+        now = utcnow()
+        row = await self._pool.fetchrow(
+            """
+            UPDATE jobs
+            SET status = 'blocked',
+                locked_by = NULL,
+                lease_expires_at = NULL,
+                enqueued_at = NULL,
+                started_at = NULL,
+                updated_at = $2
+            WHERE id = $1
+              AND status NOT IN ('completed', 'failed', 'cancelled')
+            RETURNING *;
+            """,
+            child_job_id,
+            now,
+        )
+        if row is None:
+            return None
+        return _row_to_job(row)
+
+    async def unblock_child_if_blocked(self, child_job_id: int) -> Job | None:
+        child_job_id = self._validate_job_id(child_job_id, "child_job_id")
+        now = utcnow()
+        row = await self._pool.fetchrow(
+            """
+            UPDATE jobs
+            SET status = 'pending',
+                locked_by = NULL,
+                lease_expires_at = NULL,
+                enqueued_at = NULL,
+                started_at = NULL,
+                updated_at = $2
+            WHERE id = $1
+              AND status = 'blocked'
+            RETURNING *;
+            """,
+            child_job_id,
+            now,
+        )
+        if row is None:
+            return None
+        return _row_to_job(row)
+
+    @staticmethod
+    def _validate_job_id(job_id: int, field_name: str) -> int:
+        if not isinstance(job_id, int) or isinstance(job_id, bool):
+            raise ValidationError(f"{field_name} must be an integer")
+        if job_id < 1:
+            raise ValidationError(f"{field_name} must be a positive integer")
+        return job_id
+
+    @staticmethod
+    def _validate_trigger_status(trigger_status: TriggerStatus) -> TriggerStatus:
+        try:
+            return TriggerStatus(trigger_status)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("trigger_status is invalid") from exc
 
 
 class RecurringRepository:
