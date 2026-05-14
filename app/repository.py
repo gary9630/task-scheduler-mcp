@@ -1,3 +1,5 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -76,6 +78,7 @@ class JobRepository:
         recurring_job_id=None,
         status=JobStatus.PENDING,
         max_attempts=3,
+        conn=None,
     ) -> Job:
         description = self._validate_description(description)
         scheduled_at = self._validate_scheduled_at(scheduled_at)
@@ -84,8 +87,9 @@ class JobRepository:
         idempotency_key = self._validate_idempotency_key(idempotency_key)
         recurring_job_id = await self._validate_recurring_job_id(recurring_job_id)
         now = utcnow()
+        executor = conn or self._pool
         try:
-            row = await self._pool.fetchrow(
+            row = await executor.fetchrow(
                 """
                 INSERT INTO jobs (
                   description,
@@ -421,8 +425,16 @@ class JobRepository:
 
 
 class RecurringRepository:
+    _CLAIMED_NEXT_RUN_AT = datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+
     def __init__(self, pool: asyncpg.Pool):
         self._pool = pool
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[asyncpg.Connection]:
+        async with self._pool.acquire() as conn:
+            async with conn.transaction():
+                yield conn
 
     async def create_recurring_job(
         self,
@@ -486,53 +498,76 @@ class RecurringRepository:
         recurring_job_id: int,
         status: RecurringStatus,
         next_run_at=None,
+        only_status: RecurringStatus | None = None,
     ) -> RecurringJob:
         recurring_job_id = self._validate_recurring_job_id(recurring_job_id)
         status = self._validate_recurring_status(status)
+        if only_status is not None:
+            only_status = self._validate_recurring_status(only_status)
         if next_run_at is not None:
             next_run_at = self._validate_next_run_at(next_run_at)
         now = utcnow()
 
+        status_filter = ""
+        args = [recurring_job_id, status.value, next_run_at, now]
+        if only_status is not None:
+            args.append(only_status.value)
+            status_filter = "AND status = $5"
+
         row = await self._pool.fetchrow(
-            """
+            f"""
             UPDATE recurring_jobs
             SET status = $2,
                 next_run_at = COALESCE($3, next_run_at),
                 updated_at = $4
             WHERE id = $1
+              {status_filter}
             RETURNING *;
             """,
-            recurring_job_id,
-            status.value,
-            next_run_at,
-            now,
+            *args,
         )
         if row is None:
-            raise NotFoundError(f"Recurring job {recurring_job_id} was not found")
+            refreshed = await self.get_recurring_job(recurring_job_id)
+            if refreshed is None:
+                raise NotFoundError(f"Recurring job {recurring_job_id} was not found")
+            return refreshed
         return _row_to_recurring_job(row)
 
-    async def claim_due_recurring_jobs(self, now, limit: int) -> list[RecurringJob]:
+    async def claim_due_recurring_jobs(
+        self,
+        now,
+        limit: int,
+        conn=None,
+    ) -> list[RecurringJob]:
         if limit < 0:
             raise ValidationError("limit must be non-negative")
         now = _to_utc(now)
-        rows = await self._pool.fetch(
+        executor = conn or self._pool
+        rows = await executor.fetch(
             """
             WITH due AS (
-              SELECT id
+              SELECT *
               FROM recurring_jobs
               WHERE status = 'active'
                 AND next_run_at <= $1
               ORDER BY next_run_at ASC, id ASC
               LIMIT $2
               FOR UPDATE SKIP LOCKED
+            ),
+            claimed AS (
+              UPDATE recurring_jobs
+              SET next_run_at = $3,
+                  updated_at = $1
+              WHERE id IN (SELECT id FROM due)
+              RETURNING id
             )
-            UPDATE recurring_jobs
-            SET updated_at = $1
-            WHERE id IN (SELECT id FROM due)
-            RETURNING *;
+            SELECT due.*
+            FROM due
+            JOIN claimed USING (id);
             """,
             now,
             limit,
+            self._CLAIMED_NEXT_RUN_AT,
         )
         recurring_jobs = [_row_to_recurring_job(row) for row in rows]
         return sorted(recurring_jobs, key=lambda job: (job.next_run_at, job.id))
@@ -542,11 +577,13 @@ class RecurringRepository:
         recurring_job_id: int,
         next_run_at,
         materialized_at,
+        conn=None,
     ) -> RecurringJob:
         recurring_job_id = self._validate_recurring_job_id(recurring_job_id)
         next_run_at = self._validate_next_run_at(next_run_at)
         materialized_at = _to_utc(materialized_at)
-        row = await self._pool.fetchrow(
+        executor = conn or self._pool
+        row = await executor.fetchrow(
             """
             UPDATE recurring_jobs
             SET next_run_at = $2,
@@ -562,6 +599,21 @@ class RecurringRepository:
         if row is None:
             raise NotFoundError(f"Recurring job {recurring_job_id} was not found")
         return _row_to_recurring_job(row)
+
+    async def has_non_terminal_occurrence(self, recurring_job_id: int, conn=None) -> bool:
+        recurring_job_id = self._validate_recurring_job_id(recurring_job_id)
+        executor = conn or self._pool
+        return await executor.fetchval(
+            """
+            SELECT EXISTS (
+              SELECT 1
+              FROM jobs
+              WHERE recurring_job_id = $1
+                AND status IN ('pending', 'blocked', 'queued', 'running')
+            );
+            """,
+            recurring_job_id,
+        )
 
     async def list_occurrences(
         self,

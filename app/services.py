@@ -57,10 +57,13 @@ class RecurringService:
         return await self.recurring_repo.update_recurring_status(
             recurring_job_id,
             RecurringStatus.PAUSED,
+            only_status=RecurringStatus.ACTIVE,
         )
 
     async def resume(self, recurring_job_id: int, now) -> RecurringJob:
         recurring = await self._get_existing(recurring_job_id)
+        if recurring.status != RecurringStatus.PAUSED:
+            return recurring
         timezone_info = self._validate_timezone(recurring.timezone)
         next_run_at = self._next_run_at(
             recurring.schedule_type,
@@ -72,6 +75,7 @@ class RecurringService:
             recurring_job_id,
             RecurringStatus.ACTIVE,
             next_run_at=next_run_at,
+            only_status=RecurringStatus.PAUSED,
         )
 
     async def cancel(
@@ -92,22 +96,39 @@ class RecurringService:
 
     async def materialize_due(self, now, limit=100) -> list[Job]:
         now_utc = self._to_utc(now)
-        recurring_jobs = await self.recurring_repo.claim_due_recurring_jobs(now_utc, limit)
         occurrences: list[Job] = []
 
-        for recurring in recurring_jobs:
-            occurrence = await self.job_repo.create_job(
-                recurring.description,
-                recurring.next_run_at,
-                recurring_job_id=recurring.id,
-            )
-            occurrences.append(occurrence)
-            next_run_at = self._next_after_materialization(recurring, now_utc)
-            await self.recurring_repo.advance_next_run(
-                recurring.id,
-                next_run_at,
+        async with self.recurring_repo.transaction() as conn:
+            recurring_jobs = await self.recurring_repo.claim_due_recurring_jobs(
                 now_utc,
+                limit,
+                conn=conn,
             )
+
+            for recurring in recurring_jobs:
+                skip_overlap = (
+                    recurring.overlap_policy == OverlapPolicy.SKIP
+                    and await self.recurring_repo.has_non_terminal_occurrence(
+                        recurring.id,
+                        conn=conn,
+                    )
+                )
+                if not skip_overlap:
+                    occurrence = await self.job_repo.create_job(
+                        recurring.description,
+                        recurring.next_run_at,
+                        recurring_job_id=recurring.id,
+                        conn=conn,
+                    )
+                    occurrences.append(occurrence)
+
+                next_run_at = self._next_after_materialization(recurring, now_utc)
+                await self.recurring_repo.advance_next_run(
+                    recurring.id,
+                    next_run_at,
+                    now_utc,
+                    conn=conn,
+                )
 
         return occurrences
 

@@ -70,6 +70,42 @@ async def test_pause_resume_cancel_recurring_job(recurring_service):
 
 
 @pytest.mark.asyncio
+async def test_pause_resume_do_not_reactivate_cancelled_recurring_job(recurring_service):
+    recurring = await recurring_service.create_recurring(
+        "send digest",
+        ScheduleType.CRON,
+        "*/5 * * * *",
+        "UTC",
+        NOW,
+    )
+
+    cancelled = await recurring_service.cancel(recurring.id)
+    pause_after_cancel = await recurring_service.pause(recurring.id)
+    resume_after_cancel = await recurring_service.resume(recurring.id, NOW)
+
+    assert cancelled.status == RecurringStatus.CANCELLED
+    assert pause_after_cancel.status == RecurringStatus.CANCELLED
+    assert resume_after_cancel.status == RecurringStatus.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_claim_due_recurring_jobs_claims_series_once_until_advanced(recurring_service):
+    recurring = await recurring_service.create_recurring(
+        "send digest",
+        ScheduleType.CRON,
+        "*/5 * * * *",
+        "UTC",
+        NOW,
+    )
+
+    first_claim = await recurring_service.recurring_repo.claim_due_recurring_jobs(FIVE_AFTER, limit=1)
+    second_claim = await recurring_service.recurring_repo.claim_due_recurring_jobs(FIVE_AFTER, limit=1)
+
+    assert [series.id for series in first_claim] == [recurring.id]
+    assert second_claim == []
+
+
+@pytest.mark.asyncio
 async def test_materialize_due_recurring_job_creates_occurrence(recurring_service):
     recurring = await recurring_service.create_recurring(
         "send digest",
@@ -91,6 +127,27 @@ async def test_materialize_due_recurring_job_creates_occurrence(recurring_servic
     assert occurrences[0].recurring_job_id == recurring.id
     assert refreshed.next_run_at == TEN_AFTER
     assert listed == occurrences
+
+
+@pytest.mark.asyncio
+async def test_skip_overlap_advances_without_creating_occurrence(recurring_service):
+    recurring = await recurring_service.create_recurring(
+        "send digest",
+        ScheduleType.CRON,
+        "*/5 * * * *",
+        "UTC",
+        NOW,
+    )
+    first_occurrences = await recurring_service.materialize_due(FIVE_AFTER)
+
+    second_occurrences = await recurring_service.materialize_due(TEN_AFTER)
+    refreshed = await recurring_service.recurring_repo.get_recurring_job(recurring.id)
+    listed = await recurring_service.recurring_repo.list_occurrences(recurring.id)
+
+    assert len(first_occurrences) == 1
+    assert second_occurrences == []
+    assert refreshed.next_run_at == parse_datetime_to_utc("2025-01-01T00:15:00Z")
+    assert listed == first_occurrences
 
 
 @pytest.mark.asyncio
