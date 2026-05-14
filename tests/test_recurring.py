@@ -45,6 +45,8 @@ async def test_create_rrule_recurring_job_computes_next_run(recurring_service):
     )
 
     assert recurring.schedule_type == ScheduleType.RRULE
+    assert "DTSTART:" in recurring.schedule_expr
+    assert "RRULE:FREQ=DAILY;COUNT=3" in recurring.schedule_expr
     assert recurring.next_run_at == parse_datetime_to_utc("2025-01-02T00:00:00Z")
 
 
@@ -132,6 +134,52 @@ async def test_materialize_due_recurring_job_creates_occurrence(recurring_servic
 
 
 @pytest.mark.asyncio
+async def test_skip_misfire_advances_without_creating_missed_occurrence(recurring_service):
+    start = parse_datetime_to_utc("2024-12-31T23:58:00Z")
+    recurring = await recurring_service.create_recurring(
+        "send digest",
+        ScheduleType.CRON,
+        "*/1 * * * *",
+        "UTC",
+        start,
+        misfire_policy="skip",
+        overlap_policy="allow",
+    )
+
+    occurrences = await recurring_service.materialize_due(NOW)
+    refreshed = await recurring_service.recurring_repo.get_recurring_job(recurring.id)
+    listed = await recurring_service.recurring_repo.list_occurrences(recurring.id)
+
+    assert occurrences == []
+    assert listed == []
+    assert refreshed.next_run_at > NOW
+
+
+@pytest.mark.asyncio
+async def test_finite_rrule_cancels_after_last_occurrence(recurring_service):
+    recurring = await recurring_service.create_recurring(
+        "send daily digest",
+        ScheduleType.RRULE,
+        "FREQ=DAILY;COUNT=2",
+        "UTC",
+        NOW,
+        overlap_policy="allow",
+    )
+
+    first = await recurring_service.materialize_due(parse_datetime_to_utc("2025-01-02T00:00:00Z"))
+    second = await recurring_service.materialize_due(parse_datetime_to_utc("2025-01-03T00:00:00Z"))
+    third = await recurring_service.materialize_due(parse_datetime_to_utc("2025-01-04T00:00:00Z"))
+    refreshed = await recurring_service.recurring_repo.get_recurring_job(recurring.id)
+    listed = await recurring_service.recurring_repo.list_occurrences(recurring.id)
+
+    assert len(first) == 1
+    assert len(second) == 1
+    assert third == []
+    assert refreshed.status == RecurringStatus.CANCELLED
+    assert [job.id for job in listed] == [first[0].id, second[0].id]
+
+
+@pytest.mark.asyncio
 async def test_concurrent_materialize_due_does_not_duplicate_occurrence(recurring_service):
     recurring = await recurring_service.create_recurring(
         "send digest",
@@ -198,6 +246,59 @@ async def test_skip_overlap_advances_past_now_for_catch_up_misfire(recurring_ser
     assert occurrences == []
     assert listed == [existing]
     assert refreshed.next_run_at > NOW
+
+
+@pytest.mark.asyncio
+async def test_create_recurring_validates_schedule_expr(recurring_service):
+    invalid_inputs = [
+        (ScheduleType.CRON, object()),
+        (ScheduleType.CRON, ""),
+        (ScheduleType.CRON, "not a cron"),
+        (ScheduleType.RRULE, object()),
+        (ScheduleType.RRULE, ""),
+        (ScheduleType.RRULE, "not an rrule"),
+    ]
+
+    for schedule_type, schedule_expr in invalid_inputs:
+        with pytest.raises(ValidationError):
+            await recurring_service.create_recurring(
+                "send digest",
+                schedule_type,
+                schedule_expr,
+                "UTC",
+                NOW,
+            )
+
+
+@pytest.mark.asyncio
+async def test_cancel_with_pending_occurrences_is_atomic(recurring_service, db_pool):
+    recurring = await recurring_service.create_recurring(
+        "send digest",
+        ScheduleType.CRON,
+        "*/5 * * * *",
+        "UTC",
+        NOW,
+    )
+    occurrence = await recurring_service.job_repo.create_job(
+        "pending occurrence",
+        FIVE_AFTER,
+        recurring_job_id=recurring.id,
+    )
+
+    await recurring_service.cancel(recurring.id, cancel_pending_occurrences=True)
+
+    async with db_pool.acquire() as conn:
+        recurring_status = await conn.fetchval(
+            "SELECT status FROM recurring_jobs WHERE id = $1;",
+            recurring.id,
+        )
+        occurrence_status = await conn.fetchval(
+            "SELECT status FROM jobs WHERE id = $1;",
+            occurrence.id,
+        )
+
+    assert recurring_status == "cancelled"
+    assert occurrence_status == "cancelled"
 
 
 @pytest.mark.asyncio

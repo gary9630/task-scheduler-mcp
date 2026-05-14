@@ -486,9 +486,10 @@ class RecurringRepository:
         )
         return _row_to_recurring_job(row)
 
-    async def get_recurring_job(self, recurring_job_id: int) -> RecurringJob | None:
+    async def get_recurring_job(self, recurring_job_id: int, conn=None) -> RecurringJob | None:
         recurring_job_id = self._validate_recurring_job_id(recurring_job_id)
-        row = await self._pool.fetchrow(
+        executor = conn or self._pool
+        row = await executor.fetchrow(
             "SELECT * FROM recurring_jobs WHERE id = $1;",
             recurring_job_id,
         )
@@ -502,6 +503,7 @@ class RecurringRepository:
         status: RecurringStatus,
         next_run_at=None,
         only_status: RecurringStatus | None = None,
+        conn=None,
     ) -> RecurringJob:
         recurring_job_id = self._validate_recurring_job_id(recurring_job_id)
         status = self._validate_recurring_status(status)
@@ -517,7 +519,8 @@ class RecurringRepository:
             args.append(only_status.value)
             status_filter = "AND status = $5"
 
-        row = await self._pool.fetchrow(
+        executor = conn or self._pool
+        row = await executor.fetchrow(
             f"""
             UPDATE recurring_jobs
             SET status = $2,
@@ -530,11 +533,18 @@ class RecurringRepository:
             *args,
         )
         if row is None:
-            refreshed = await self.get_recurring_job(recurring_job_id)
+            refreshed = await self.get_recurring_job(recurring_job_id, conn=conn)
             if refreshed is None:
                 raise NotFoundError(f"Recurring job {recurring_job_id} was not found")
             return refreshed
         return _row_to_recurring_job(row)
+
+    async def cancel_recurring_job(self, recurring_job_id: int, conn=None) -> RecurringJob:
+        return await self.update_recurring_status(
+            recurring_job_id,
+            RecurringStatus.CANCELLED,
+            conn=conn,
+        )
 
     async def claim_due_recurring_jobs(
         self,
@@ -632,11 +642,12 @@ class RecurringRepository:
         )
         return [_row_to_job(row) for row in rows]
 
-    async def cancel_pending_occurrences(self, recurring_job_id: int, reason: str) -> int:
+    async def cancel_pending_occurrences(self, recurring_job_id: int, reason: str, conn=None) -> int:
         recurring_job_id = self._validate_recurring_job_id(recurring_job_id)
         reason = JobRepository._validate_optional_text(reason, "reason")
         now = utcnow()
-        result = await self._pool.execute(
+        executor = conn or self._pool
+        result = await executor.execute(
             """
             UPDATE jobs
             SET status = 'cancelled',

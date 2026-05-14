@@ -41,6 +41,9 @@ class RecurringService:
         timezone_info = self._validate_timezone(timezone_name)
         misfire_policy = self._validate_misfire_policy(misfire_policy)
         overlap_policy = self._validate_overlap_policy(overlap_policy)
+        schedule_expr = self._validate_schedule_expr(schedule_expr)
+        if schedule_type == ScheduleType.RRULE:
+            schedule_expr = self._normalize_rrule_expr(schedule_expr, now, timezone_info)
         next_run_at = self._next_run_at(schedule_type, schedule_expr, timezone_info, now)
 
         return await self.recurring_repo.create_recurring_job(
@@ -83,14 +86,15 @@ class RecurringService:
         recurring_job_id: int,
         cancel_pending_occurrences=False,
     ) -> RecurringJob:
-        recurring = await self.recurring_repo.update_recurring_status(
-            recurring_job_id,
-            RecurringStatus.CANCELLED,
-        )
-        if cancel_pending_occurrences:
+        if not cancel_pending_occurrences:
+            return await self.recurring_repo.cancel_recurring_job(recurring_job_id)
+
+        async with self.recurring_repo.transaction() as conn:
+            recurring = await self.recurring_repo.cancel_recurring_job(recurring_job_id, conn=conn)
             await self.recurring_repo.cancel_pending_occurrences(
                 recurring_job_id,
                 "recurring job cancelled",
+                conn=conn,
             )
         return recurring
 
@@ -113,7 +117,11 @@ class RecurringService:
                         conn=conn,
                     )
                 )
-                if not skip_overlap:
+                skip_misfire = (
+                    recurring.misfire_policy == MisfirePolicy.SKIP
+                    and recurring.next_run_at < now_utc
+                )
+                if not skip_overlap and not skip_misfire:
                     occurrence = await self.job_repo.create_job(
                         recurring.description,
                         recurring.next_run_at,
@@ -125,14 +133,17 @@ class RecurringService:
                 next_run_at = self._next_after_materialization(
                     recurring,
                     now_utc,
-                    advance_from_now=skip_overlap,
+                    advance_from_now=skip_overlap or skip_misfire,
                 )
-                await self.recurring_repo.advance_next_run(
-                    recurring.id,
-                    next_run_at,
-                    now_utc,
-                    conn=conn,
-                )
+                if next_run_at is None:
+                    await self.recurring_repo.cancel_recurring_job(recurring.id, conn=conn)
+                else:
+                    await self.recurring_repo.advance_next_run(
+                        recurring.id,
+                        next_run_at,
+                        now_utc,
+                        conn=conn,
+                    )
 
         return occurrences
 
@@ -147,13 +158,13 @@ class RecurringService:
         recurring: RecurringJob,
         now,
         advance_from_now=False,
-    ) -> datetime:
+    ) -> datetime | None:
         timezone_info = self._validate_timezone(recurring.timezone)
         if advance_from_now or recurring.misfire_policy == MisfirePolicy.LATEST_ONLY:
             base = now
         else:
             base = recurring.next_run_at
-        return self._next_run_at(
+        return self._next_run_at_or_none(
             recurring.schedule_type,
             recurring.schedule_expr,
             timezone_info,
@@ -167,6 +178,19 @@ class RecurringService:
         timezone_info: ZoneInfo,
         now,
     ) -> datetime:
+        next_run = self._next_run_at_or_none(schedule_type, schedule_expr, timezone_info, now)
+        if next_run is None:
+            raise ValidationError("schedule_expr has no future occurrences")
+        return next_run
+
+    def _next_run_at_or_none(
+        self,
+        schedule_type: ScheduleType,
+        schedule_expr: str,
+        timezone_info: ZoneInfo,
+        now,
+    ) -> datetime | None:
+        schedule_expr = self._validate_schedule_expr(schedule_expr)
         now_local = self._to_utc(now).astimezone(timezone_info)
         if schedule_type == ScheduleType.CRON:
             return self._next_cron_run(schedule_expr, now_local)
@@ -179,20 +203,45 @@ class RecurringService:
         try:
             iterator = croniter(schedule_expr, now_local)
             next_run = iterator.get_next(datetime)
-        except (CroniterBadCronError, ValueError) as exc:
+        except (AttributeError, CroniterBadCronError, TypeError, ValueError) as exc:
             raise ValidationError("schedule_expr is not a valid cron expression") from exc
         return RecurringService._to_utc(next_run)
 
     @staticmethod
-    def _next_rrule_run(schedule_expr: str, now_local: datetime) -> datetime:
+    def _next_rrule_run(schedule_expr: str, now_local: datetime) -> datetime | None:
         try:
-            rule = rrulestr(schedule_expr, dtstart=now_local)
+            if RecurringService._rrule_has_dtstart(schedule_expr):
+                rule = rrulestr(schedule_expr)
+            else:
+                rule = rrulestr(schedule_expr, dtstart=now_local)
             next_run = rule.after(now_local, inc=False)
-        except (TypeError, ValueError) as exc:
+        except (AttributeError, TypeError, ValueError) as exc:
             raise ValidationError("schedule_expr is not a valid RRULE") from exc
         if next_run is None:
-            raise ValidationError("schedule_expr has no future occurrences")
+            return None
         return RecurringService._to_utc(next_run)
+
+    @staticmethod
+    def _normalize_rrule_expr(schedule_expr: str, now, timezone_info: ZoneInfo) -> str:
+        if RecurringService._rrule_has_dtstart(schedule_expr):
+            return schedule_expr
+        now_local = RecurringService._to_utc(now).astimezone(timezone_info)
+        first_run = RecurringService._next_rrule_run(schedule_expr, now_local)
+        if first_run is None:
+            raise ValidationError("schedule_expr has no future occurrences")
+        dtstart = first_run.strftime("%Y%m%dT%H%M%SZ")
+        if schedule_expr.upper().startswith("RRULE:"):
+            rrule = schedule_expr
+        else:
+            rrule = f"RRULE:{schedule_expr}"
+        return f"DTSTART:{dtstart}\n{rrule}"
+
+    @staticmethod
+    def _rrule_has_dtstart(schedule_expr: str) -> bool:
+        return any(
+            line.strip().upper().startswith("DTSTART")
+            for line in schedule_expr.splitlines()
+        )
 
     @staticmethod
     def _validate_timezone(timezone_name: str) -> ZoneInfo:
@@ -210,22 +259,31 @@ class RecurringService:
     def _validate_schedule_type(schedule_type) -> ScheduleType:
         try:
             return ScheduleType(schedule_type)
-        except ValueError as exc:
+        except (TypeError, ValueError) as exc:
             raise ValidationError("schedule_type is invalid") from exc
 
     @staticmethod
     def _validate_misfire_policy(misfire_policy) -> MisfirePolicy:
         try:
             return MisfirePolicy(misfire_policy)
-        except ValueError as exc:
+        except (TypeError, ValueError) as exc:
             raise ValidationError("misfire_policy is invalid") from exc
 
     @staticmethod
     def _validate_overlap_policy(overlap_policy) -> OverlapPolicy:
         try:
             return OverlapPolicy(overlap_policy)
-        except ValueError as exc:
+        except (TypeError, ValueError) as exc:
             raise ValidationError("overlap_policy is invalid") from exc
+
+    @staticmethod
+    def _validate_schedule_expr(schedule_expr) -> str:
+        if not isinstance(schedule_expr, str):
+            raise ValidationError("schedule_expr must be a string")
+        schedule_expr = schedule_expr.strip()
+        if not schedule_expr:
+            raise ValidationError("schedule_expr is required")
+        return schedule_expr
 
     @staticmethod
     def _to_utc(value: datetime) -> datetime:

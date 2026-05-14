@@ -188,6 +188,51 @@ async def test_create_job_uses_conn_for_recurring_validation_when_provided():
 
 
 @pytest.mark.asyncio
+async def test_create_job_validates_uncommitted_recurring_job_on_provided_conn(job_repo, db_pool):
+    async with db_pool.acquire() as conn:
+        async with conn.transaction():
+            recurring_id = await conn.fetchval(
+                """
+                INSERT INTO recurring_jobs (
+                  description,
+                  schedule_type,
+                  schedule_expr,
+                  timezone,
+                  next_run_at,
+                  status,
+                  misfire_policy,
+                  overlap_policy,
+                  created_at,
+                  updated_at
+                )
+                VALUES (
+                  'daily report',
+                  'cron',
+                  '0 0 * * *',
+                  'UTC',
+                  $1,
+                  'active',
+                  'skip',
+                  'skip',
+                  $1,
+                  $1
+                )
+                RETURNING id;
+                """,
+                DUE_AT,
+            )
+
+            job = await job_repo.create_job(
+                "uncommitted recurring occurrence",
+                DUE_AT,
+                recurring_job_id=recurring_id,
+                conn=conn,
+            )
+
+            assert job.recurring_job_id == recurring_id
+
+
+@pytest.mark.asyncio
 async def test_get_job_returns_created_job_and_missing_none(job_repo):
     created = await job_repo.create_job("lookup", DUE_AT)
 
