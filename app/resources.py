@@ -1,6 +1,6 @@
 from typing import Any
 
-from app.errors import NotFoundError
+from app.errors import NotFoundError, ValidationError
 from app.schemas import event_to_dict, job_to_dict, recurring_to_dict
 
 
@@ -30,6 +30,8 @@ async def read_recurring_occurrences_resource(
     limit=50,
     offset=0,
 ) -> dict[str, Any]:
+    limit = _validate_limit(limit)
+    offset = _validate_offset(offset)
     recurring = await _get_existing_recurring(services, recurring_job_id)
     jobs = await services.recurring.recurring_repo.list_occurrences(
         recurring_job_id,
@@ -50,3 +52,19 @@ async def _get_existing_recurring(services, recurring_job_id: int):
     if recurring is None:
         raise NotFoundError(f"Recurring job {recurring_job_id} was not found")
     return recurring
+
+
+def _validate_limit(limit: int) -> int:
+    if not isinstance(limit, int) or isinstance(limit, bool):
+        raise ValidationError("limit must be an integer")
+    if limit < 0:
+        raise ValidationError("limit must be non-negative")
+    return min(limit, 100)
+
+
+def _validate_offset(offset: int) -> int:
+    if not isinstance(offset, int) or isinstance(offset, bool):
+        raise ValidationError("offset must be an integer")
+    if offset < 0:
+        raise ValidationError("offset must be non-negative")
+    return offset
