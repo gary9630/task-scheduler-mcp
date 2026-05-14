@@ -24,3 +24,10 @@ async def db_pool(test_database_url):
     finally:
         await reset_schema(pool)
         await pool.close()
+
+
+@pytest_asyncio.fixture
+async def job_repo(db_pool):
+    from app.repository import JobRepository
+
+    return JobRepository(db_pool)
