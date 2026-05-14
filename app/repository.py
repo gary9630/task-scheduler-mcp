@@ -85,39 +85,33 @@ class JobRepository:
         max_attempts=3,
     ) -> Job:
         description = self._validate_description(description)
-        if max_attempts < 1:
-            raise ValidationError("max_attempts must be at least 1")
-
-        scheduled_at = _to_utc(scheduled_at)
+        scheduled_at = self._validate_scheduled_at(scheduled_at)
+        status = self._validate_status(status)
+        max_attempts = self._validate_max_attempts(max_attempts)
         now = utcnow()
         row = await self._pool.fetchrow(
             """
-            WITH inserted AS (
-              INSERT INTO jobs (
-                description,
-                scheduled_at,
-                bucket_start,
-                status,
-                attempts,
-                max_attempts,
-                idempotency_key,
-                recurring_job_id,
-                created_at,
-                updated_at
-              )
-              VALUES ($1, $2, $3, $4, 0, $5, $6, $7, $8, $8)
-              ON CONFLICT (idempotency_key) DO NOTHING
-              RETURNING *
+            INSERT INTO jobs (
+              description,
+              scheduled_at,
+              bucket_start,
+              status,
+              attempts,
+              max_attempts,
+              idempotency_key,
+              recurring_job_id,
+              created_at,
+              updated_at
             )
-            SELECT * FROM inserted
-            UNION ALL
-            SELECT * FROM jobs WHERE idempotency_key = $6
-            LIMIT 1;
+            VALUES ($1, $2, $3, $4, 0, $5, $6, $7, $8, $8)
+            ON CONFLICT (idempotency_key) DO UPDATE
+            SET idempotency_key = EXCLUDED.idempotency_key
+            RETURNING *;
             """,
             description,
             scheduled_at,
             bucket_start_for(scheduled_at),
-            JobStatus(status).value,
+            status.value,
             max_attempts,
             idempotency_key,
             recurring_job_id,
@@ -169,44 +163,36 @@ class JobRepository:
 
     async def cancel_job(self, job_id: int, reason: str | None = None) -> Job:
         reason = self._validate_optional_text(reason, "reason")
-        job = await self.get_job(job_id)
-        if job is None:
-            raise NotFoundError(f"Job {job_id} was not found")
-        if job.status in TERMINAL_STATUSES:
-            return job
-
         now = utcnow()
-        if job.status == JobStatus.RUNNING:
-            row = await self._pool.fetchrow(
-                """
-                UPDATE jobs
-                SET cancel_requested = TRUE,
-                    error = COALESCE($2, error),
-                    updated_at = $3
-                WHERE id = $1
-                  AND status = 'running'
-                RETURNING *;
-                """,
-                job_id,
-                reason,
-                now,
-            )
-        else:
-            row = await self._pool.fetchrow(
-                """
-                UPDATE jobs
-                SET status = 'cancelled',
-                    error = $2,
-                    cancelled_at = $3,
-                    updated_at = $3
-                WHERE id = $1
-                  AND status IN ('pending', 'blocked', 'queued')
-                RETURNING *;
-                """,
-                job_id,
-                reason,
-                now,
-            )
+        row = await self._pool.fetchrow(
+            """
+            UPDATE jobs
+            SET status = CASE
+                  WHEN status IN ('pending', 'blocked', 'queued') THEN 'cancelled'
+                  ELSE status
+                END,
+                cancel_requested = CASE
+                  WHEN status = 'running' THEN TRUE
+                  ELSE cancel_requested
+                END,
+                error = CASE
+                  WHEN status = 'running' THEN COALESCE($2, error)
+                  WHEN status IN ('pending', 'blocked', 'queued') THEN $2
+                  ELSE error
+                END,
+                cancelled_at = CASE
+                  WHEN status IN ('pending', 'blocked', 'queued') THEN $3
+                  ELSE cancelled_at
+                END,
+                updated_at = $3
+            WHERE id = $1
+              AND status IN ('pending', 'blocked', 'queued', 'running')
+            RETURNING *;
+            """,
+            job_id,
+            reason,
+            now,
+        )
         if row is None:
             refreshed = await self.get_job(job_id)
             if refreshed is None:
@@ -364,6 +350,27 @@ class JobRepository:
         if len(description) > 2000:
             raise ValidationError("description must be 2000 characters or fewer")
         return description
+
+    @staticmethod
+    def _validate_scheduled_at(scheduled_at: datetime) -> datetime:
+        if not isinstance(scheduled_at, datetime):
+            raise ValidationError("scheduled_at must be a datetime")
+        return _to_utc(scheduled_at)
+
+    @staticmethod
+    def _validate_status(status: JobStatus) -> JobStatus:
+        try:
+            return JobStatus(status)
+        except ValueError as exc:
+            raise ValidationError("status is invalid") from exc
+
+    @staticmethod
+    def _validate_max_attempts(max_attempts: int) -> int:
+        if not isinstance(max_attempts, int) or isinstance(max_attempts, bool):
+            raise ValidationError("max_attempts must be an integer")
+        if max_attempts < 1:
+            raise ValidationError("max_attempts must be at least 1")
+        return max_attempts
 
     @staticmethod
     def _validate_optional_text(value: str | None, field_name: str) -> str | None:

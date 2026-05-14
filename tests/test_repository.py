@@ -1,5 +1,8 @@
+import asyncio
+
 import pytest
 
+from app.errors import ValidationError
 from app.models import JobStatus
 from app.time_utils import parse_datetime_to_utc
 
@@ -35,6 +38,47 @@ async def test_create_job_with_same_idempotency_key_returns_existing(job_repo):
 
 
 @pytest.mark.asyncio
+async def test_concurrent_create_with_same_idempotency_key_returns_same_job(job_repo):
+    jobs = await asyncio.gather(
+        *[
+            job_repo.create_job(
+                f"send report {index}",
+                DUE_AT,
+                idempotency_key="concurrent-request-1",
+            )
+            for index in range(10)
+        ]
+    )
+
+    assert {job.id for job in jobs} == {jobs[0].id}
+    assert len(await job_repo.list_jobs()) == 1
+
+
+@pytest.mark.asyncio
+async def test_create_job_validation_failures(job_repo):
+    invalid_inputs = [
+        {"description": "", "scheduled_at": DUE_AT},
+        {"description": "x" * 2001, "scheduled_at": DUE_AT},
+        {"description": "valid", "scheduled_at": object()},
+        {"description": "valid", "scheduled_at": DUE_AT, "status": "bogus"},
+        {"description": "valid", "scheduled_at": DUE_AT, "max_attempts": 0},
+        {"description": "valid", "scheduled_at": DUE_AT, "max_attempts": "three"},
+    ]
+
+    for kwargs in invalid_inputs:
+        with pytest.raises(ValidationError):
+            await job_repo.create_job(**kwargs)
+
+
+@pytest.mark.asyncio
+async def test_get_job_returns_created_job_and_missing_none(job_repo):
+    created = await job_repo.create_job("lookup", DUE_AT)
+
+    assert await job_repo.get_job(created.id) == created
+    assert await job_repo.get_job(999) is None
+
+
+@pytest.mark.asyncio
 async def test_list_jobs_is_id_ascending(job_repo):
     third = await job_repo.create_job("third", FUTURE_AT)
     first = await job_repo.create_job("first", DUE_AT)
@@ -46,6 +90,91 @@ async def test_list_jobs_is_id_ascending(job_repo):
 
 
 @pytest.mark.asyncio
+async def test_list_jobs_filters_limit_and_offset_together(job_repo, db_pool):
+    async with db_pool.acquire() as conn:
+        recurring_id = await conn.fetchval(
+            """
+            INSERT INTO recurring_jobs (
+              description,
+              schedule_type,
+              schedule_expr,
+              timezone,
+              next_run_at,
+              status,
+              misfire_policy,
+              overlap_policy,
+              created_at,
+              updated_at
+            )
+            VALUES (
+              'daily report',
+              'cron',
+              '0 0 * * *',
+              'UTC',
+              $1,
+              'active',
+              'skip',
+              'skip',
+              $1,
+              $1
+            )
+            RETURNING id;
+            """,
+            DUE_AT,
+        )
+        other_recurring_id = await conn.fetchval(
+            """
+            INSERT INTO recurring_jobs (
+              description,
+              schedule_type,
+              schedule_expr,
+              timezone,
+              next_run_at,
+              status,
+              misfire_policy,
+              overlap_policy,
+              created_at,
+              updated_at
+            )
+            VALUES (
+              'weekly report',
+              'cron',
+              '0 0 * * 0',
+              'UTC',
+              $1,
+              'active',
+              'skip',
+              'skip',
+              $1,
+              $1
+            )
+            RETURNING id;
+            """,
+            DUE_AT,
+        )
+    first = await job_repo.create_job("first", DUE_AT, recurring_job_id=recurring_id)
+    second = await job_repo.create_job("second", DUE_AT, recurring_job_id=recurring_id)
+    third = await job_repo.create_job("third", DUE_AT, recurring_job_id=recurring_id)
+    await job_repo.create_job(
+        "completed",
+        DUE_AT,
+        recurring_job_id=recurring_id,
+        status=JobStatus.COMPLETED,
+    )
+    await job_repo.create_job("other recurring", DUE_AT, recurring_job_id=other_recurring_id)
+
+    jobs = await job_repo.list_jobs(
+        status=JobStatus.PENDING,
+        recurring_job_id=recurring_id,
+        limit=2,
+        offset=1,
+    )
+
+    assert [job.id for job in jobs] == [second.id, third.id]
+    assert first.id not in [job.id for job in jobs]
+
+
+@pytest.mark.asyncio
 async def test_cancel_pending_job_sets_cancelled(job_repo):
     job = await job_repo.create_job("cancel me", DUE_AT)
 
@@ -54,6 +183,35 @@ async def test_cancel_pending_job_sets_cancelled(job_repo):
     assert cancelled.status == JobStatus.CANCELLED
     assert cancelled.error == "not needed"
     assert cancelled.cancelled_at is not None
+
+
+@pytest.mark.asyncio
+async def test_cancel_blocked_and_queued_jobs_sets_cancelled(job_repo):
+    blocked = await job_repo.create_job("blocked", DUE_AT, status=JobStatus.BLOCKED)
+    queued = await job_repo.create_job("queued", DUE_AT)
+    await job_repo.claim_due_jobs(DUE_AT)
+
+    cancelled_blocked = await job_repo.cancel_job(blocked.id, reason="blocked reason")
+    cancelled_queued = await job_repo.cancel_job(queued.id, reason="queued reason")
+
+    assert cancelled_blocked.status == JobStatus.CANCELLED
+    assert cancelled_blocked.error == "blocked reason"
+    assert cancelled_queued.status == JobStatus.CANCELLED
+    assert cancelled_queued.error == "queued reason"
+
+
+@pytest.mark.asyncio
+async def test_cancel_running_job_requests_cancel_without_terminal_mutation(job_repo):
+    job = await job_repo.create_job("running", DUE_AT)
+    await job_repo.claim_due_jobs(DUE_AT)
+    running = await job_repo.start_job(job.id, worker_id="worker-1", lease_seconds=30)
+
+    cancelled = await job_repo.cancel_job(running.id, reason="stop soon")
+
+    assert cancelled.status == JobStatus.RUNNING
+    assert cancelled.cancel_requested is True
+    assert cancelled.error == "stop soon"
+    assert cancelled.cancelled_at is None
 
 
 @pytest.mark.asyncio
@@ -86,6 +244,22 @@ async def test_future_job_is_not_claimed(job_repo):
 
 
 @pytest.mark.asyncio
+async def test_concurrent_claim_does_not_double_claim_due_jobs(job_repo):
+    created = [
+        await job_repo.create_job(f"job {index}", DUE_AT)
+        for index in range(20)
+    ]
+
+    claimed_batches = await asyncio.gather(
+        *[job_repo.claim_due_jobs(DUE_AT, limit=5) for _ in range(4)]
+    )
+    claimed_ids = [job.id for batch in claimed_batches for job in batch]
+
+    assert sorted(claimed_ids) == [job.id for job in created]
+    assert len(claimed_ids) == len(set(claimed_ids))
+
+
+@pytest.mark.asyncio
 async def test_start_job_only_starts_queued_jobs(job_repo):
     queued = await job_repo.create_job("ready", DUE_AT)
     pending = await job_repo.create_job("not queued", DUE_AT)
@@ -100,6 +274,20 @@ async def test_start_job_only_starts_queued_jobs(job_repo):
     assert started.locked_by == "worker-1"
     assert started.lease_expires_at is not None
     assert pending_start is None
+
+
+@pytest.mark.asyncio
+async def test_invalid_transitions_do_not_mutate_jobs(job_repo):
+    pending = await job_repo.create_job("pending", DUE_AT)
+    queued = await job_repo.create_job("queued", DUE_AT, status=JobStatus.QUEUED)
+
+    assert await job_repo.start_job(pending.id, worker_id="worker-1", lease_seconds=30) is None
+    complete_queued = await job_repo.complete_job(queued.id, result="not done")
+
+    assert await job_repo.get_job(pending.id) == pending
+    assert complete_queued.status == JobStatus.QUEUED
+    assert complete_queued.result is None
+    assert await job_repo.get_job(queued.id) == complete_queued
 
 
 @pytest.mark.asyncio
