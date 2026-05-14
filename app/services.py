@@ -429,12 +429,9 @@ class RecurringService:
     @staticmethod
     def _validate_overlap_policy(overlap_policy) -> OverlapPolicy:
         try:
-            overlap_policy = OverlapPolicy(overlap_policy)
+            return OverlapPolicy(overlap_policy)
         except (TypeError, ValueError) as exc:
             raise ValidationError("overlap_policy is invalid") from exc
-        if overlap_policy == OverlapPolicy.QUEUE:
-            raise ValidationError("overlap_policy queue is not supported")
-        return overlap_policy
 
     @staticmethod
     def _validate_schedule_expr(schedule_expr) -> str:

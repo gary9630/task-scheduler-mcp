@@ -116,16 +116,23 @@ async def test_create_recurring_normalizes_timezone_name(recurring_service):
 
 
 @pytest.mark.asyncio
-async def test_create_recurring_rejects_queue_overlap_policy(recurring_service):
-    with pytest.raises(ValidationError):
-        await recurring_service.create_recurring(
-            "send digest",
-            ScheduleType.CRON,
-            "*/5 * * * *",
-            "UTC",
-            NOW,
-            overlap_policy="queue",
-        )
+async def test_queue_overlap_materializes_pending_occurrences(recurring_service):
+    recurring = await recurring_service.create_recurring(
+        "send digest",
+        ScheduleType.CRON,
+        "*/5 * * * *",
+        "UTC",
+        NOW,
+        overlap_policy="queue",
+    )
+
+    first = await recurring_service.materialize_due(FIVE_AFTER)
+    second = await recurring_service.materialize_due(TEN_AFTER)
+    listed = await recurring_service.recurring_repo.list_occurrences(recurring.id)
+
+    assert [job.scheduled_at for job in first] == [FIVE_AFTER]
+    assert [job.scheduled_at for job in second] == [TEN_AFTER]
+    assert [job.status for job in listed] == [JobStatus.PENDING, JobStatus.PENDING]
 
 
 @pytest.mark.asyncio
@@ -171,7 +178,7 @@ async def test_pause_resume_do_not_reactivate_cancelled_recurring_job(recurring_
 
 
 @pytest.mark.asyncio
-async def test_claim_due_recurring_jobs_requires_transaction_conn(recurring_service):
+async def test_claim_due_recurring_jobs_returns_due_series_without_conn(recurring_service):
     recurring = await recurring_service.create_recurring(
         "send digest",
         ScheduleType.CRON,
@@ -180,10 +187,10 @@ async def test_claim_due_recurring_jobs_requires_transaction_conn(recurring_serv
         NOW,
     )
 
-    with pytest.raises(ValidationError):
-        await recurring_service.recurring_repo.claim_due_recurring_jobs(FIVE_AFTER, limit=1)
+    claimed = await recurring_service.recurring_repo.claim_due_recurring_jobs(FIVE_AFTER, limit=1)
     refreshed = await recurring_service.recurring_repo.get_recurring_job(recurring.id)
 
+    assert claimed == [recurring]
     assert refreshed.next_run_at == FIVE_AFTER
 
 

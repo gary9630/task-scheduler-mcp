@@ -582,7 +582,13 @@ class RecurringRepository:
         if limit < 0:
             raise ValidationError("limit must be non-negative")
         if conn is None:
-            raise ValidationError("claim_due_recurring_jobs requires a transaction connection")
+            async with self._pool.acquire() as acquired_conn:
+                async with acquired_conn.transaction():
+                    return await self.claim_due_recurring_jobs(
+                        now,
+                        limit,
+                        conn=acquired_conn,
+                    )
         is_in_transaction = getattr(conn, "is_in_transaction", None)
         if not callable(is_in_transaction) or not is_in_transaction():
             raise ValidationError("claim_due_recurring_jobs requires an active transaction")
