@@ -98,6 +98,45 @@ async def test_claim_skips_child_locked_for_dependency_creation(db_pool, job_rep
 
 
 @pytest.mark.asyncio
+async def test_create_dependency_locks_parent_until_dependency_commits(
+    job_repo,
+    dependency_service,
+    monkeypatch,
+):
+    parent = await job_repo.create_job("parent", DUE_AT)
+    child = await job_repo.create_job("child", DUE_AT)
+    await job_repo.claim_due_jobs(DUE_AT, limit=1)
+    await job_repo.start_job(parent.id, worker_id="worker-1", lease_seconds=30)
+    parent_locked = asyncio.Event()
+    release_parent = asyncio.Event()
+    original_get_job_for_update = job_repo.get_job_for_update
+
+    async def get_job_for_update_with_pause(job_id, conn):
+        job = await original_get_job_for_update(job_id, conn)
+        if job_id == parent.id:
+            parent_locked.set()
+            await release_parent.wait()
+        return job
+
+    monkeypatch.setattr(job_repo, "get_job_for_update", get_job_for_update_with_pause)
+    create_task = asyncio.create_task(dependency_service.create_dependency(parent.id, child.id))
+
+    await asyncio.wait_for(parent_locked.wait(), timeout=1)
+    complete_task = asyncio.create_task(job_repo.complete_job(parent.id, result="ok"))
+    await asyncio.sleep(0.05)
+
+    assert complete_task.done() is False
+
+    release_parent.set()
+    dependency = await asyncio.wait_for(create_task, timeout=1)
+    completed = await asyncio.wait_for(complete_task, timeout=1)
+
+    assert dependency.parent_job_id == parent.id
+    assert dependency.child_job_id == child.id
+    assert completed.status == JobStatus.COMPLETED
+
+
+@pytest.mark.asyncio
 async def test_child_unblocks_when_parent_completed(job_repo, dependency_service):
     parent = await job_repo.create_job("parent", DUE_AT)
     child = await job_repo.create_job("child", DUE_AT)
