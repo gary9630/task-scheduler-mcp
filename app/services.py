@@ -128,10 +128,11 @@ class RecurringService:
                     and recurring.next_run_at < now_utc
                 )
                 if not skip_overlap and not skip_misfire:
+                    scheduled_at = self._materialized_scheduled_at(recurring, now_utc)
                     occurrence = await self.job_repo.create_job(
                         recurring.description,
-                        recurring.next_run_at,
-                        idempotency_key=self._occurrence_idempotency_key(recurring),
+                        scheduled_at,
+                        idempotency_key=self._occurrence_idempotency_key(recurring.id, scheduled_at),
                         recurring_job_id=recurring.id,
                         conn=conn,
                     )
@@ -183,11 +184,77 @@ class RecurringService:
             base,
         )
 
+    def _materialized_scheduled_at(self, recurring: RecurringJob, now) -> datetime:
+        if recurring.misfire_policy != MisfirePolicy.LATEST_ONLY:
+            return recurring.next_run_at
+
+        timezone_info = self._validate_timezone(recurring.timezone)
+        latest_due = self._latest_due_at_or_none(
+            recurring.schedule_type,
+            recurring.schedule_expr,
+            timezone_info,
+            now,
+        )
+        if latest_due is None or latest_due < recurring.next_run_at:
+            return recurring.next_run_at
+        return latest_due
+
     @staticmethod
-    def _occurrence_idempotency_key(recurring: RecurringJob) -> str:
-        scheduled_at = RecurringService._to_utc(recurring.next_run_at).replace(microsecond=0)
+    def _occurrence_idempotency_key(recurring_job_id: int, scheduled_at: datetime) -> str:
+        scheduled_at = RecurringService._to_utc(scheduled_at).replace(microsecond=0)
         timestamp = scheduled_at.isoformat().replace("+00:00", "Z")
-        return f"recurring:{recurring.id}:{timestamp}"
+        return f"recurring:{recurring_job_id}:{timestamp}"
+
+    def _latest_due_at_or_none(
+        self,
+        schedule_type: ScheduleType,
+        schedule_expr: str,
+        timezone_info: ZoneInfo,
+        now,
+    ) -> datetime | None:
+        schedule_expr = self._validate_schedule_expr(schedule_expr)
+        now_local = self._to_utc(now).astimezone(timezone_info)
+        if schedule_type == ScheduleType.CRON:
+            return self._latest_cron_run(schedule_expr, now_local)
+        if schedule_type == ScheduleType.RRULE:
+            return self._latest_rrule_run(schedule_expr, now_local, timezone_info)
+        raise ValidationError("schedule_type is invalid")
+
+    @staticmethod
+    def _latest_cron_run(schedule_expr: str, now_local: datetime) -> datetime:
+        try:
+            if croniter.match(schedule_expr, now_local):
+                latest_run = now_local
+            else:
+                latest_run = croniter(schedule_expr, now_local).get_prev(datetime)
+        except (AttributeError, CroniterBadCronError, TypeError, ValueError) as exc:
+            raise ValidationError("schedule_expr is not a valid cron expression") from exc
+        return RecurringService._to_utc(latest_run)
+
+    @staticmethod
+    def _latest_rrule_run(
+        schedule_expr: str,
+        now_local: datetime,
+        timezone_info: ZoneInfo,
+    ) -> datetime | None:
+        try:
+            if RecurringService._rrule_has_dtstart(schedule_expr):
+                rule = rrulestr(
+                    RecurringService._apply_timezone_to_floating_dtstart(
+                        schedule_expr,
+                        RecurringService._timezone_key(timezone_info),
+                    )
+                )
+            else:
+                rule = rrulestr(schedule_expr, dtstart=now_local)
+            latest_run = rule.before(now_local, inc=True)
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise ValidationError("schedule_expr is not a valid RRULE") from exc
+        if latest_run is None:
+            return None
+        if latest_run.tzinfo is None:
+            latest_run = latest_run.replace(tzinfo=timezone_info)
+        return RecurringService._to_utc(latest_run)
 
     def _next_run_at(
         self,

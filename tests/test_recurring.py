@@ -392,7 +392,30 @@ async def test_latest_only_misfire_materializes_one_occurrence(recurring_service
     listed = await recurring_service.recurring_repo.list_occurrences(recurring.id)
 
     assert len(occurrences) == 1
-    assert occurrences[0].scheduled_at == FIVE_AFTER
+    assert occurrences[0].scheduled_at == ONE_HOUR
+    assert occurrences[0].idempotency_key == "recurring:1:2025-01-01T01:00:00Z"
     assert occurrences[0].recurring_job_id == recurring.id
     assert refreshed.next_run_at == ONE_HOUR_FIVE
+    assert listed == occurrences
+
+
+@pytest.mark.asyncio
+async def test_latest_only_rrule_materializes_latest_due_occurrence(recurring_service):
+    recurring = await recurring_service.create_recurring(
+        "send hourly digest",
+        ScheduleType.RRULE,
+        "FREQ=HOURLY;COUNT=5",
+        "UTC",
+        NOW,
+        overlap_policy="allow",
+    )
+
+    occurrences = await recurring_service.materialize_due(parse_datetime_to_utc("2025-01-01T03:30:00Z"))
+    refreshed = await recurring_service.recurring_repo.get_recurring_job(recurring.id)
+    listed = await recurring_service.recurring_repo.list_occurrences(recurring.id)
+
+    assert len(occurrences) == 1
+    assert occurrences[0].scheduled_at == parse_datetime_to_utc("2025-01-01T03:00:00Z")
+    assert occurrences[0].idempotency_key == "recurring:1:2025-01-01T03:00:00Z"
+    assert refreshed.next_run_at == parse_datetime_to_utc("2025-01-01T04:00:00Z")
     assert listed == occurrences
