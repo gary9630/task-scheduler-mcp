@@ -177,8 +177,9 @@ class JobRepository:
         )
         return [_row_to_job(row) for row in rows]
 
-    async def get_job(self, job_id: int) -> Job | None:
-        row = await self._pool.fetchrow("SELECT * FROM jobs WHERE id = $1;", job_id)
+    async def get_job(self, job_id: int, conn=None) -> Job | None:
+        executor = conn or self._pool
+        row = await executor.fetchrow("SELECT * FROM jobs WHERE id = $1;", job_id)
         if row is None:
             return None
         return _row_to_job(row)
@@ -492,21 +493,37 @@ class JobRepository:
 
 
 class DependencyRepository:
+    _DEPENDENCY_GRAPH_LOCK_KEY = 901337
+
     def __init__(self, pool: asyncpg.Pool):
         self._pool = pool
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[asyncpg.Connection]:
+        async with self._pool.acquire() as conn:
+            async with conn.transaction():
+                yield conn
+
+    async def lock_dependency_graph(self, conn) -> None:
+        await conn.fetchval(
+            "SELECT pg_advisory_xact_lock($1);",
+            self._DEPENDENCY_GRAPH_LOCK_KEY,
+        )
 
     async def create_dependency(
         self,
         parent_job_id: int,
         child_job_id: int,
         trigger_status: TriggerStatus,
+        conn=None,
     ) -> JobDependency:
         parent_job_id = self._validate_job_id(parent_job_id, "parent_job_id")
         child_job_id = self._validate_job_id(child_job_id, "child_job_id")
         trigger_status = self._validate_trigger_status(trigger_status)
         now = utcnow()
+        executor = conn or self._pool
         try:
-            row = await self._pool.fetchrow(
+            row = await executor.fetchrow(
                 """
                 INSERT INTO job_dependencies (
                   parent_job_id,
@@ -530,9 +547,10 @@ class DependencyRepository:
             raise ValidationError("dependency references a missing job") from exc
         return _row_to_job_dependency(row)
 
-    async def list_for_job(self, job_id: int) -> list[JobDependency]:
+    async def list_for_job(self, job_id: int, conn=None) -> list[JobDependency]:
         job_id = self._validate_job_id(job_id, "job_id")
-        rows = await self._pool.fetch(
+        executor = conn or self._pool
+        rows = await executor.fetch(
             """
             SELECT *
             FROM job_dependencies
@@ -544,9 +562,10 @@ class DependencyRepository:
         )
         return [_row_to_job_dependency(row) for row in rows]
 
-    async def parents_for_child(self, child_job_id: int) -> list[JobDependency]:
+    async def parents_for_child(self, child_job_id: int, conn=None) -> list[JobDependency]:
         child_job_id = self._validate_job_id(child_job_id, "child_job_id")
-        rows = await self._pool.fetch(
+        executor = conn or self._pool
+        rows = await executor.fetch(
             """
             SELECT *
             FROM job_dependencies
@@ -557,9 +576,10 @@ class DependencyRepository:
         )
         return [_row_to_job_dependency(row) for row in rows]
 
-    async def children_for_parent(self, parent_job_id: int) -> list[JobDependency]:
+    async def children_for_parent(self, parent_job_id: int, conn=None) -> list[JobDependency]:
         parent_job_id = self._validate_job_id(parent_job_id, "parent_job_id")
-        rows = await self._pool.fetch(
+        executor = conn or self._pool
+        rows = await executor.fetch(
             """
             SELECT *
             FROM job_dependencies
@@ -570,10 +590,11 @@ class DependencyRepository:
         )
         return [_row_to_job_dependency(row) for row in rows]
 
-    async def has_path(self, start_job_id: int, target_job_id: int) -> bool:
+    async def has_path(self, start_job_id: int, target_job_id: int, conn=None) -> bool:
         start_job_id = self._validate_job_id(start_job_id, "start_job_id")
         target_job_id = self._validate_job_id(target_job_id, "target_job_id")
-        return await self._pool.fetchval(
+        executor = conn or self._pool
+        return await executor.fetchval(
             """
             WITH RECURSIVE dependency_path(child_job_id) AS (
               SELECT child_job_id
@@ -597,10 +618,11 @@ class DependencyRepository:
             target_job_id,
         )
 
-    async def block_child_if_non_terminal(self, child_job_id: int) -> Job | None:
+    async def block_child_if_non_terminal(self, child_job_id: int, conn=None) -> Job | None:
         child_job_id = self._validate_job_id(child_job_id, "child_job_id")
         now = utcnow()
-        row = await self._pool.fetchrow(
+        executor = conn or self._pool
+        row = await executor.fetchrow(
             """
             UPDATE jobs
             SET status = 'blocked',
@@ -610,7 +632,7 @@ class DependencyRepository:
                 started_at = NULL,
                 updated_at = $2
             WHERE id = $1
-              AND status NOT IN ('completed', 'failed', 'cancelled')
+              AND status IN ('pending', 'blocked')
             RETURNING *;
             """,
             child_job_id,
@@ -620,10 +642,11 @@ class DependencyRepository:
             return None
         return _row_to_job(row)
 
-    async def unblock_child_if_blocked(self, child_job_id: int) -> Job | None:
+    async def unblock_child_if_blocked(self, child_job_id: int, conn=None) -> Job | None:
         child_job_id = self._validate_job_id(child_job_id, "child_job_id")
         now = utcnow()
-        row = await self._pool.fetchrow(
+        executor = conn or self._pool
+        row = await executor.fetchrow(
             """
             UPDATE jobs
             SET status = 'pending',

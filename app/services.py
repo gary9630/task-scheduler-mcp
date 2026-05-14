@@ -45,22 +45,25 @@ class DependencyService:
         if parent_job_id == child_job_id:
             raise ValidationError("job cannot depend on itself")
 
-        parent = await self._get_existing_job(parent_job_id)
-        child = await self._get_existing_job(child_job_id)
-        if await self.dependency_repo.has_path(child.id, parent.id):
-            raise ValidationError("dependency cycle would be created")
+        async with self.dependency_repo.transaction() as conn:
+            await self.dependency_repo.lock_dependency_graph(conn)
+            parent = await self._get_existing_job(parent_job_id, conn=conn)
+            child = await self._get_existing_job(child_job_id, conn=conn)
+            if await self.dependency_repo.has_path(child.id, parent.id, conn=conn):
+                raise ValidationError("dependency cycle would be created")
 
-        dependency = await self.dependency_repo.create_dependency(
-            parent.id,
-            child.id,
-            trigger_status,
-        )
-        if child.status not in TERMINAL_JOB_STATUSES:
-            if await self._all_parent_dependencies_satisfied(child.id):
-                await self.dependency_repo.unblock_child_if_blocked(child.id)
-            else:
-                await self.dependency_repo.block_child_if_non_terminal(child.id)
-        return dependency
+            dependency = await self.dependency_repo.create_dependency(
+                parent.id,
+                child.id,
+                trigger_status,
+                conn=conn,
+            )
+            if child.status not in TERMINAL_JOB_STATUSES:
+                if await self._all_parent_dependencies_satisfied(child.id, conn=conn):
+                    await self.dependency_repo.unblock_child_if_blocked(child.id, conn=conn)
+                else:
+                    await self.dependency_repo.block_child_if_non_terminal(child.id, conn=conn)
+            return dependency
 
     async def list_dependencies(self, job_id: int) -> list[JobDependency]:
         await self._get_existing_job(job_id)
@@ -81,10 +84,10 @@ class DependencyService:
                     unblocked.append(updated)
         return unblocked
 
-    async def _all_parent_dependencies_satisfied(self, child_job_id: int) -> bool:
-        dependencies = await self.dependency_repo.parents_for_child(child_job_id)
+    async def _all_parent_dependencies_satisfied(self, child_job_id: int, conn=None) -> bool:
+        dependencies = await self.dependency_repo.parents_for_child(child_job_id, conn=conn)
         for dependency in dependencies:
-            parent = await self.job_repo.get_job(dependency.parent_job_id)
+            parent = await self.job_repo.get_job(dependency.parent_job_id, conn=conn)
             if parent is None or not self._dependency_is_satisfied(parent, dependency):
                 return False
         return True
@@ -97,8 +100,8 @@ class DependencyService:
             return parent.status == JobStatus.FAILED
         return parent.status in {JobStatus.COMPLETED, JobStatus.FAILED}
 
-    async def _get_existing_job(self, job_id: int) -> Job:
-        job = await self.job_repo.get_job(job_id)
+    async def _get_existing_job(self, job_id: int, conn=None) -> Job:
+        job = await self.job_repo.get_job(job_id, conn=conn)
         if job is None:
             raise NotFoundError(f"Job {job_id} was not found")
         return job

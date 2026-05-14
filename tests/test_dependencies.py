@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 
 from app.errors import ValidationError
@@ -45,6 +47,39 @@ async def test_dependency_cycle_is_rejected(job_repo, dependency_service):
 
     with pytest.raises(ValidationError, match="cycle"):
         await dependency_service.create_dependency(child.id, parent.id)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_reverse_dependencies_do_not_create_cycle(job_repo, dependency_service):
+    first = await job_repo.create_job("first", DUE_AT)
+    second = await job_repo.create_job("second", DUE_AT)
+
+    results = await asyncio.gather(
+        dependency_service.create_dependency(first.id, second.id),
+        dependency_service.create_dependency(second.id, first.id),
+        return_exceptions=True,
+    )
+    dependencies = await dependency_service.list_dependencies(first.id)
+
+    assert len(dependencies) == 1
+    assert any(isinstance(result, ValidationError) for result in results)
+
+
+@pytest.mark.asyncio
+async def test_create_dependency_does_not_block_running_child(job_repo, dependency_service):
+    parent = await job_repo.create_job("parent", DUE_AT)
+    child = await job_repo.create_job("child", DUE_AT)
+    await job_repo.claim_due_jobs(DUE_AT)
+    running_child = await job_repo.start_job(child.id, worker_id="worker-1", lease_seconds=30)
+
+    dependency = await dependency_service.create_dependency(parent.id, child.id)
+    refreshed_child = await job_repo.get_job(child.id)
+
+    assert dependency.child_job_id == child.id
+    assert refreshed_child.status == JobStatus.RUNNING
+    assert refreshed_child.locked_by == running_child.locked_by
+    assert refreshed_child.lease_expires_at == running_child.lease_expires_at
+    assert refreshed_child.started_at == running_child.started_at
 
 
 @pytest.mark.asyncio
