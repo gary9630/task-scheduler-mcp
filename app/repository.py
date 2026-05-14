@@ -16,13 +16,6 @@ from app.models import (
 from app.time_utils import bucket_start_for, utcnow
 
 
-TERMINAL_STATUSES = {
-    JobStatus.COMPLETED,
-    JobStatus.FAILED,
-    JobStatus.CANCELLED,
-}
-
-
 def _to_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
@@ -88,35 +81,40 @@ class JobRepository:
         scheduled_at = self._validate_scheduled_at(scheduled_at)
         status = self._validate_status(status)
         max_attempts = self._validate_max_attempts(max_attempts)
+        idempotency_key = self._validate_idempotency_key(idempotency_key)
+        recurring_job_id = await self._validate_recurring_job_id(recurring_job_id)
         now = utcnow()
-        row = await self._pool.fetchrow(
-            """
-            INSERT INTO jobs (
-              description,
-              scheduled_at,
-              bucket_start,
-              status,
-              attempts,
-              max_attempts,
-              idempotency_key,
-              recurring_job_id,
-              created_at,
-              updated_at
+        try:
+            row = await self._pool.fetchrow(
+                """
+                INSERT INTO jobs (
+                  description,
+                  scheduled_at,
+                  bucket_start,
+                  status,
+                  attempts,
+                  max_attempts,
+                  idempotency_key,
+                  recurring_job_id,
+                  created_at,
+                  updated_at
+                )
+                VALUES ($1, $2, $3, $4, 0, $5, $6, $7, $8, $8)
+                ON CONFLICT (idempotency_key) DO UPDATE
+                SET idempotency_key = EXCLUDED.idempotency_key
+                RETURNING *;
+                """,
+                description,
+                scheduled_at,
+                bucket_start_for(scheduled_at),
+                status.value,
+                max_attempts,
+                idempotency_key,
+                recurring_job_id,
+                now,
             )
-            VALUES ($1, $2, $3, $4, 0, $5, $6, $7, $8, $8)
-            ON CONFLICT (idempotency_key) DO UPDATE
-            SET idempotency_key = EXCLUDED.idempotency_key
-            RETURNING *;
-            """,
-            description,
-            scheduled_at,
-            bucket_start_for(scheduled_at),
-            status.value,
-            max_attempts,
-            idempotency_key,
-            recurring_job_id,
-            now,
-        )
+        except asyncpg.ForeignKeyViolationError as exc:
+            raise ValidationError("recurring_job_id does not reference an existing recurring job") from exc
         return _row_to_job(row)
 
     async def list_jobs(
@@ -371,6 +369,35 @@ class JobRepository:
         if max_attempts < 1:
             raise ValidationError("max_attempts must be at least 1")
         return max_attempts
+
+    @staticmethod
+    def _validate_idempotency_key(idempotency_key: str | None) -> str | None:
+        if idempotency_key is None:
+            return None
+        if not isinstance(idempotency_key, str):
+            raise ValidationError("idempotency_key must be a string")
+        idempotency_key = idempotency_key.strip()
+        if not idempotency_key:
+            raise ValidationError("idempotency_key must not be empty")
+        if len(idempotency_key) > 128:
+            raise ValidationError("idempotency_key must be 128 characters or fewer")
+        return idempotency_key
+
+    async def _validate_recurring_job_id(self, recurring_job_id: int | None) -> int | None:
+        if recurring_job_id is None:
+            return None
+        if not isinstance(recurring_job_id, int) or isinstance(recurring_job_id, bool):
+            raise ValidationError("recurring_job_id must be an integer")
+        if recurring_job_id < 1:
+            raise ValidationError("recurring_job_id must be a positive integer")
+
+        exists = await self._pool.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM recurring_jobs WHERE id = $1);",
+            recurring_job_id,
+        )
+        if not exists:
+            raise ValidationError("recurring_job_id does not reference an existing recurring job")
+        return recurring_job_id
 
     @staticmethod
     def _validate_optional_text(value: str | None, field_name: str) -> str | None:

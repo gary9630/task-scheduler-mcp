@@ -38,6 +38,15 @@ async def test_create_job_with_same_idempotency_key_returns_existing(job_repo):
 
 
 @pytest.mark.asyncio
+async def test_create_job_trims_idempotency_key(job_repo):
+    first = await job_repo.create_job("send report", DUE_AT, idempotency_key=" request-1 ")
+    second = await job_repo.create_job("different report", DUE_AT, idempotency_key="request-1")
+
+    assert first.idempotency_key == "request-1"
+    assert second == first
+
+
+@pytest.mark.asyncio
 async def test_concurrent_create_with_same_idempotency_key_returns_same_job(job_repo):
     jobs = await asyncio.gather(
         *[
@@ -63,11 +72,65 @@ async def test_create_job_validation_failures(job_repo):
         {"description": "valid", "scheduled_at": DUE_AT, "status": "bogus"},
         {"description": "valid", "scheduled_at": DUE_AT, "max_attempts": 0},
         {"description": "valid", "scheduled_at": DUE_AT, "max_attempts": "three"},
+        {"description": "valid", "scheduled_at": DUE_AT, "idempotency_key": ""},
+        {"description": "valid", "scheduled_at": DUE_AT, "idempotency_key": "   "},
+        {"description": "valid", "scheduled_at": DUE_AT, "idempotency_key": object()},
+        {"description": "valid", "scheduled_at": DUE_AT, "idempotency_key": "x" * 129},
+        {"description": "valid", "scheduled_at": DUE_AT, "recurring_job_id": 0},
+        {"description": "valid", "scheduled_at": DUE_AT, "recurring_job_id": -1},
+        {"description": "valid", "scheduled_at": DUE_AT, "recurring_job_id": "1"},
+        {"description": "valid", "scheduled_at": DUE_AT, "recurring_job_id": True},
+        {"description": "valid", "scheduled_at": DUE_AT, "recurring_job_id": 999},
     ]
 
     for kwargs in invalid_inputs:
         with pytest.raises(ValidationError):
             await job_repo.create_job(**kwargs)
+
+
+@pytest.mark.asyncio
+async def test_create_job_allows_none_and_existing_recurring_job(job_repo, db_pool):
+    async with db_pool.acquire() as conn:
+        recurring_id = await conn.fetchval(
+            """
+            INSERT INTO recurring_jobs (
+              description,
+              schedule_type,
+              schedule_expr,
+              timezone,
+              next_run_at,
+              status,
+              misfire_policy,
+              overlap_policy,
+              created_at,
+              updated_at
+            )
+            VALUES (
+              'daily report',
+              'cron',
+              '0 0 * * *',
+              'UTC',
+              $1,
+              'active',
+              'skip',
+              'skip',
+              $1,
+              $1
+            )
+            RETURNING id;
+            """,
+            DUE_AT,
+        )
+
+    without_recurring = await job_repo.create_job("one-off", DUE_AT)
+    with_recurring = await job_repo.create_job(
+        "recurring occurrence",
+        DUE_AT,
+        recurring_job_id=recurring_id,
+    )
+
+    assert without_recurring.recurring_job_id is None
+    assert with_recurring.recurring_job_id == recurring_id
 
 
 @pytest.mark.asyncio
