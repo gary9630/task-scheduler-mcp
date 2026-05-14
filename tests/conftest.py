@@ -31,3 +31,11 @@ async def job_repo(db_pool):
     from app.repository import JobRepository
 
     return JobRepository(db_pool)
+
+
+@pytest_asyncio.fixture
+async def recurring_service(db_pool, job_repo):
+    from app.repository import RecurringRepository
+    from app.services import RecurringService
+
+    return RecurringService(RecurringRepository(db_pool), job_repo)

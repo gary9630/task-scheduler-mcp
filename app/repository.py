@@ -418,3 +418,244 @@ class JobRepository:
         if not worker_id:
             raise ValidationError("worker_id is required")
         return worker_id
+
+
+class RecurringRepository:
+    def __init__(self, pool: asyncpg.Pool):
+        self._pool = pool
+
+    async def create_recurring_job(
+        self,
+        description,
+        schedule_type,
+        schedule_expr,
+        timezone_name,
+        next_run_at,
+        misfire_policy,
+        overlap_policy,
+    ) -> RecurringJob:
+        description = JobRepository._validate_description(description)
+        schedule_type = self._validate_schedule_type(schedule_type)
+        schedule_expr = self._validate_required_text(schedule_expr, "schedule_expr")
+        timezone_name = self._validate_required_text(timezone_name, "timezone")
+        next_run_at = self._validate_next_run_at(next_run_at)
+        misfire_policy = self._validate_misfire_policy(misfire_policy)
+        overlap_policy = self._validate_overlap_policy(overlap_policy)
+        now = utcnow()
+
+        row = await self._pool.fetchrow(
+            """
+            INSERT INTO recurring_jobs (
+              description,
+              schedule_type,
+              schedule_expr,
+              timezone,
+              next_run_at,
+              status,
+              misfire_policy,
+              overlap_policy,
+              created_at,
+              updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $8, $8)
+            RETURNING *;
+            """,
+            description,
+            schedule_type.value,
+            schedule_expr,
+            timezone_name,
+            next_run_at,
+            misfire_policy.value,
+            overlap_policy.value,
+            now,
+        )
+        return _row_to_recurring_job(row)
+
+    async def get_recurring_job(self, recurring_job_id: int) -> RecurringJob | None:
+        recurring_job_id = self._validate_recurring_job_id(recurring_job_id)
+        row = await self._pool.fetchrow(
+            "SELECT * FROM recurring_jobs WHERE id = $1;",
+            recurring_job_id,
+        )
+        if row is None:
+            return None
+        return _row_to_recurring_job(row)
+
+    async def update_recurring_status(
+        self,
+        recurring_job_id: int,
+        status: RecurringStatus,
+        next_run_at=None,
+    ) -> RecurringJob:
+        recurring_job_id = self._validate_recurring_job_id(recurring_job_id)
+        status = self._validate_recurring_status(status)
+        if next_run_at is not None:
+            next_run_at = self._validate_next_run_at(next_run_at)
+        now = utcnow()
+
+        row = await self._pool.fetchrow(
+            """
+            UPDATE recurring_jobs
+            SET status = $2,
+                next_run_at = COALESCE($3, next_run_at),
+                updated_at = $4
+            WHERE id = $1
+            RETURNING *;
+            """,
+            recurring_job_id,
+            status.value,
+            next_run_at,
+            now,
+        )
+        if row is None:
+            raise NotFoundError(f"Recurring job {recurring_job_id} was not found")
+        return _row_to_recurring_job(row)
+
+    async def claim_due_recurring_jobs(self, now, limit: int) -> list[RecurringJob]:
+        if limit < 0:
+            raise ValidationError("limit must be non-negative")
+        now = _to_utc(now)
+        rows = await self._pool.fetch(
+            """
+            WITH due AS (
+              SELECT id
+              FROM recurring_jobs
+              WHERE status = 'active'
+                AND next_run_at <= $1
+              ORDER BY next_run_at ASC, id ASC
+              LIMIT $2
+              FOR UPDATE SKIP LOCKED
+            )
+            UPDATE recurring_jobs
+            SET updated_at = $1
+            WHERE id IN (SELECT id FROM due)
+            RETURNING *;
+            """,
+            now,
+            limit,
+        )
+        recurring_jobs = [_row_to_recurring_job(row) for row in rows]
+        return sorted(recurring_jobs, key=lambda job: (job.next_run_at, job.id))
+
+    async def advance_next_run(
+        self,
+        recurring_job_id: int,
+        next_run_at,
+        materialized_at,
+    ) -> RecurringJob:
+        recurring_job_id = self._validate_recurring_job_id(recurring_job_id)
+        next_run_at = self._validate_next_run_at(next_run_at)
+        materialized_at = _to_utc(materialized_at)
+        row = await self._pool.fetchrow(
+            """
+            UPDATE recurring_jobs
+            SET next_run_at = $2,
+                last_materialized_at = $3,
+                updated_at = $3
+            WHERE id = $1
+            RETURNING *;
+            """,
+            recurring_job_id,
+            next_run_at,
+            materialized_at,
+        )
+        if row is None:
+            raise NotFoundError(f"Recurring job {recurring_job_id} was not found")
+        return _row_to_recurring_job(row)
+
+    async def list_occurrences(
+        self,
+        recurring_job_id: int,
+        limit=50,
+        offset=0,
+    ) -> list[Job]:
+        recurring_job_id = self._validate_recurring_job_id(recurring_job_id)
+        if limit < 0:
+            raise ValidationError("limit must be non-negative")
+        if offset < 0:
+            raise ValidationError("offset must be non-negative")
+        rows = await self._pool.fetch(
+            """
+            SELECT *
+            FROM jobs
+            WHERE recurring_job_id = $1
+            ORDER BY scheduled_at ASC, id ASC
+            LIMIT $2
+            OFFSET $3;
+            """,
+            recurring_job_id,
+            limit,
+            offset,
+        )
+        return [_row_to_job(row) for row in rows]
+
+    async def cancel_pending_occurrences(self, recurring_job_id: int, reason: str) -> int:
+        recurring_job_id = self._validate_recurring_job_id(recurring_job_id)
+        reason = JobRepository._validate_optional_text(reason, "reason")
+        now = utcnow()
+        result = await self._pool.execute(
+            """
+            UPDATE jobs
+            SET status = 'cancelled',
+                error = $2,
+                cancelled_at = $3,
+                updated_at = $3
+            WHERE recurring_job_id = $1
+              AND status IN ('pending', 'blocked', 'queued');
+            """,
+            recurring_job_id,
+            reason,
+            now,
+        )
+        return int(result.rsplit(" ", 1)[-1])
+
+    @staticmethod
+    def _validate_recurring_job_id(recurring_job_id: int) -> int:
+        if not isinstance(recurring_job_id, int) or isinstance(recurring_job_id, bool):
+            raise ValidationError("recurring_job_id must be an integer")
+        if recurring_job_id < 1:
+            raise ValidationError("recurring_job_id must be a positive integer")
+        return recurring_job_id
+
+    @staticmethod
+    def _validate_required_text(value: str, field_name: str) -> str:
+        if not isinstance(value, str):
+            raise ValidationError(f"{field_name} must be a string")
+        value = value.strip()
+        if not value:
+            raise ValidationError(f"{field_name} is required")
+        return value
+
+    @staticmethod
+    def _validate_schedule_type(schedule_type: ScheduleType) -> ScheduleType:
+        try:
+            return ScheduleType(schedule_type)
+        except ValueError as exc:
+            raise ValidationError("schedule_type is invalid") from exc
+
+    @staticmethod
+    def _validate_recurring_status(status: RecurringStatus) -> RecurringStatus:
+        try:
+            return RecurringStatus(status)
+        except ValueError as exc:
+            raise ValidationError("status is invalid") from exc
+
+    @staticmethod
+    def _validate_misfire_policy(misfire_policy: MisfirePolicy) -> MisfirePolicy:
+        try:
+            return MisfirePolicy(misfire_policy)
+        except ValueError as exc:
+            raise ValidationError("misfire_policy is invalid") from exc
+
+    @staticmethod
+    def _validate_overlap_policy(overlap_policy: OverlapPolicy) -> OverlapPolicy:
+        try:
+            return OverlapPolicy(overlap_policy)
+        except ValueError as exc:
+            raise ValidationError("overlap_policy is invalid") from exc
+
+    @staticmethod
+    def _validate_next_run_at(next_run_at: datetime) -> datetime:
+        if not isinstance(next_run_at, datetime):
+            raise ValidationError("next_run_at must be a datetime")
+        return _to_utc(next_run_at)

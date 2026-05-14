@@ -1,0 +1,114 @@
+from datetime import timezone
+
+import pytest
+
+from app.models import JobStatus, RecurringStatus, ScheduleType
+from app.time_utils import parse_datetime_to_utc
+
+
+NOW = parse_datetime_to_utc("2025-01-01T00:00:00Z")
+FIVE_AFTER = parse_datetime_to_utc("2025-01-01T00:05:00Z")
+TEN_AFTER = parse_datetime_to_utc("2025-01-01T00:10:00Z")
+ONE_HOUR = parse_datetime_to_utc("2025-01-01T01:00:00Z")
+ONE_HOUR_FIVE = parse_datetime_to_utc("2025-01-01T01:05:00Z")
+
+
+@pytest.mark.asyncio
+async def test_create_cron_recurring_job_computes_next_run(recurring_service):
+    recurring = await recurring_service.create_recurring(
+        "send digest",
+        ScheduleType.CRON,
+        "*/5 * * * *",
+        "UTC",
+        NOW,
+    )
+
+    assert recurring.id == 1
+    assert recurring.description == "send digest"
+    assert recurring.schedule_type == ScheduleType.CRON
+    assert recurring.schedule_expr == "*/5 * * * *"
+    assert recurring.timezone == "UTC"
+    assert recurring.status == RecurringStatus.ACTIVE
+    assert recurring.next_run_at == FIVE_AFTER
+
+
+@pytest.mark.asyncio
+async def test_create_rrule_recurring_job_computes_next_run(recurring_service):
+    recurring = await recurring_service.create_recurring(
+        "send daily digest",
+        ScheduleType.RRULE,
+        "FREQ=DAILY;COUNT=3",
+        "UTC",
+        NOW,
+    )
+
+    assert recurring.schedule_type == ScheduleType.RRULE
+    assert recurring.next_run_at == parse_datetime_to_utc("2025-01-02T00:00:00Z")
+
+
+@pytest.mark.asyncio
+async def test_pause_resume_cancel_recurring_job(recurring_service):
+    recurring = await recurring_service.create_recurring(
+        "send digest",
+        ScheduleType.CRON,
+        "*/5 * * * *",
+        "UTC",
+        NOW,
+    )
+
+    paused = await recurring_service.pause(recurring.id)
+    resumed = await recurring_service.resume(
+        recurring.id,
+        parse_datetime_to_utc("2025-01-01T00:02:00Z"),
+    )
+    cancelled = await recurring_service.cancel(recurring.id)
+
+    assert paused.status == RecurringStatus.PAUSED
+    assert resumed.status == RecurringStatus.ACTIVE
+    assert resumed.next_run_at == FIVE_AFTER
+    assert cancelled.status == RecurringStatus.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_materialize_due_recurring_job_creates_occurrence(recurring_service):
+    recurring = await recurring_service.create_recurring(
+        "send digest",
+        ScheduleType.CRON,
+        "*/5 * * * *",
+        "UTC",
+        NOW,
+    )
+
+    occurrences = await recurring_service.materialize_due(FIVE_AFTER)
+    refreshed = await recurring_service.recurring_repo.get_recurring_job(recurring.id)
+    listed = await recurring_service.recurring_repo.list_occurrences(recurring.id)
+
+    assert len(occurrences) == 1
+    assert occurrences[0].description == "send digest"
+    assert occurrences[0].status == JobStatus.PENDING
+    assert occurrences[0].scheduled_at == FIVE_AFTER
+    assert occurrences[0].scheduled_at.tzinfo == timezone.utc
+    assert occurrences[0].recurring_job_id == recurring.id
+    assert refreshed.next_run_at == TEN_AFTER
+    assert listed == occurrences
+
+
+@pytest.mark.asyncio
+async def test_latest_only_misfire_materializes_one_occurrence(recurring_service):
+    recurring = await recurring_service.create_recurring(
+        "send digest",
+        ScheduleType.CRON,
+        "*/5 * * * *",
+        "UTC",
+        NOW,
+    )
+
+    occurrences = await recurring_service.materialize_due(ONE_HOUR)
+    refreshed = await recurring_service.recurring_repo.get_recurring_job(recurring.id)
+    listed = await recurring_service.recurring_repo.list_occurrences(recurring.id)
+
+    assert len(occurrences) == 1
+    assert occurrences[0].scheduled_at == FIVE_AFTER
+    assert occurrences[0].recurring_job_id == recurring.id
+    assert refreshed.next_run_at == ONE_HOUR_FIVE
+    assert listed == occurrences
