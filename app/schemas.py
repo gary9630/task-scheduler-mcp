@@ -25,7 +25,7 @@ TASK_LIST_SCHEMA = {
     "properties": {
         "status": {"type": "string", "enum": JOB_STATUSES},
         "recurring_job_id": {"type": "integer", "minimum": 1},
-        "limit": {"type": "integer", "minimum": 0, "maximum": 100},
+        "limit": {"type": "integer", "minimum": 0},
         "offset": {"type": "integer", "minimum": 0},
     },
 }

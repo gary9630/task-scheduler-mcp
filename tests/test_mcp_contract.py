@@ -1,10 +1,12 @@
 import pytest
 
-from app.errors import NotFoundError
+from app.errors import NotFoundError, ValidationError
 from app.registry import dispatch_tool
+from app.time_utils import parse_datetime_to_utc
 
 
 SCHEDULED_AT = "2025-01-01T00:00:00Z"
+DUE_AT = parse_datetime_to_utc(SCHEDULED_AT)
 
 
 @pytest.mark.asyncio
@@ -151,3 +153,261 @@ async def test_dependency_create_list_contract(app_services):
 async def test_missing_job_returns_clear_error(app_services):
     with pytest.raises(NotFoundError, match="Job 999 was not found"):
         await dispatch_tool(app_services, "task.status", {"job_id": 999})
+
+
+@pytest.mark.asyncio
+async def test_task_create_with_invalid_depends_on_does_not_leave_job_or_event(app_services):
+    with pytest.raises(NotFoundError, match="Job 999 was not found"):
+        await dispatch_tool(
+            app_services,
+            "task.create",
+            {
+                "description": "child",
+                "scheduled_at": SCHEDULED_AT,
+                "depends_on": [999],
+            },
+        )
+
+    listed = await dispatch_tool(app_services, "task.list", {})
+
+    assert listed["jobs"] == []
+    assert listed["count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_task_create_with_duplicate_depends_on_is_rejected_before_job_creation(app_services):
+    parent = await dispatch_tool(
+        app_services,
+        "task.create",
+        {"description": "parent", "scheduled_at": SCHEDULED_AT},
+    )
+
+    with pytest.raises(ValidationError, match="depends_on contains duplicate job_id"):
+        await dispatch_tool(
+            app_services,
+            "task.create",
+            {
+                "description": "child",
+                "scheduled_at": SCHEDULED_AT,
+                "depends_on": [parent["job_id"], parent["job_id"]],
+            },
+        )
+
+    listed = await dispatch_tool(app_services, "task.list", {})
+
+    assert [job["description"] for job in listed["jobs"]] == ["parent"]
+
+
+@pytest.mark.asyncio
+async def test_idempotent_task_create_with_depends_on_does_not_duplicate_events(app_services):
+    parent = await dispatch_tool(
+        app_services,
+        "task.create",
+        {"description": "parent", "scheduled_at": SCHEDULED_AT},
+    )
+    first = await dispatch_tool(
+        app_services,
+        "task.create",
+        {
+            "description": "child",
+            "scheduled_at": SCHEDULED_AT,
+            "idempotency_key": "request-1",
+            "depends_on": [parent["job_id"]],
+        },
+    )
+    second = await dispatch_tool(
+        app_services,
+        "task.create",
+        {
+            "description": "child",
+            "scheduled_at": SCHEDULED_AT,
+            "idempotency_key": "request-1",
+            "depends_on": [parent["job_id"]],
+        },
+    )
+
+    assert second["job_id"] == first["job_id"]
+    dependencies = await dispatch_tool(
+        app_services,
+        "task.dependency.list",
+        {"job_id": first["job_id"]},
+    )
+    events = await app_services.events.list_for_job(first["job_id"])
+
+    assert dependencies["count"] == 1
+    assert [event.event_type for event in events].count("task.created") == 1
+    assert [event.event_type for event in events].count("dependency.created") == 1
+
+
+@pytest.mark.asyncio
+async def test_dependency_create_is_idempotent_for_same_trigger(app_services):
+    parent = await dispatch_tool(
+        app_services,
+        "task.create",
+        {"description": "parent", "scheduled_at": SCHEDULED_AT},
+    )
+    child = await dispatch_tool(
+        app_services,
+        "task.create",
+        {"description": "child", "scheduled_at": SCHEDULED_AT},
+    )
+    first = await dispatch_tool(
+        app_services,
+        "task.dependency.create",
+        {"parent_job_id": parent["job_id"], "child_job_id": child["job_id"]},
+    )
+    second = await dispatch_tool(
+        app_services,
+        "task.dependency.create",
+        {"parent_job_id": parent["job_id"], "child_job_id": child["job_id"]},
+    )
+
+    assert second == first
+    events = await app_services.events.list_for_job(child["job_id"])
+
+    assert [event.event_type for event in events].count("dependency.created") == 1
+
+
+@pytest.mark.asyncio
+async def test_dependency_create_conflicting_trigger_is_rejected(app_services):
+    parent = await dispatch_tool(
+        app_services,
+        "task.create",
+        {"description": "parent", "scheduled_at": SCHEDULED_AT},
+    )
+    child = await dispatch_tool(
+        app_services,
+        "task.create",
+        {"description": "child", "scheduled_at": SCHEDULED_AT},
+    )
+    await dispatch_tool(
+        app_services,
+        "task.dependency.create",
+        {"parent_job_id": parent["job_id"], "child_job_id": child["job_id"]},
+    )
+
+    with pytest.raises(ValidationError, match="dependency already exists with a different trigger_status"):
+        await dispatch_tool(
+            app_services,
+            "task.dependency.create",
+            {
+                "parent_job_id": parent["job_id"],
+                "child_job_id": child["job_id"],
+                "trigger_status": "failed",
+            },
+        )
+
+
+@pytest.mark.asyncio
+async def test_terminal_cancel_does_not_emit_cancellation_event(app_services, job_repo):
+    completed = await job_repo.create_job("done", DUE_AT, status="completed")
+
+    cancelled = await dispatch_tool(
+        app_services,
+        "task.cancel",
+        {"job_id": completed.id, "reason": "too late"},
+    )
+    events = await app_services.events.list_for_job(completed.id)
+
+    assert cancelled == {"job_id": completed.id, "status": "completed"}
+    assert [event.event_type for event in events] == []
+
+
+@pytest.mark.asyncio
+async def test_completion_failure_retry_events_require_running_transition(app_services, job_repo):
+    completed = await job_repo.create_job("done", DUE_AT, status="completed")
+    pending_retry = await job_repo.create_job("pending", DUE_AT)
+    failed = await job_repo.create_job("failed", DUE_AT, status="failed", max_attempts=1)
+
+    await app_services.tasks.complete_task(completed.id, "again")
+    await app_services.tasks.fail_or_retry_task(pending_retry.id, "not running")
+    await app_services.tasks.fail_or_retry_task(failed.id, "again")
+
+    assert await app_services.events.list_for_job(completed.id) == []
+    assert await app_services.events.list_for_job(pending_retry.id) == []
+    assert await app_services.events.list_for_job(failed.id) == []
+
+
+@pytest.mark.asyncio
+async def test_recurring_noop_pause_cancel_do_not_emit_duplicate_events(app_services):
+    recurring = await dispatch_tool(
+        app_services,
+        "task.recurring.create",
+        {
+            "description": "send digest",
+            "schedule_type": "cron",
+            "schedule_expr": "*/5 * * * *",
+            "timezone": "UTC",
+        },
+    )
+
+    await dispatch_tool(
+        app_services,
+        "task.recurring.pause",
+        {"recurring_job_id": recurring["recurring_job_id"]},
+    )
+    await dispatch_tool(
+        app_services,
+        "task.recurring.pause",
+        {"recurring_job_id": recurring["recurring_job_id"]},
+    )
+    await dispatch_tool(
+        app_services,
+        "task.recurring.resume",
+        {"recurring_job_id": recurring["recurring_job_id"]},
+    )
+    await dispatch_tool(
+        app_services,
+        "task.recurring.cancel",
+        {"recurring_job_id": recurring["recurring_job_id"]},
+    )
+    await dispatch_tool(
+        app_services,
+        "task.recurring.pause",
+        {"recurring_job_id": recurring["recurring_job_id"]},
+    )
+    await dispatch_tool(
+        app_services,
+        "task.recurring.cancel",
+        {"recurring_job_id": recurring["recurring_job_id"]},
+    )
+    events = await app_services.events.list_for_recurring_job(recurring["recurring_job_id"])
+
+    assert [event.event_type for event in events].count("recurring.paused") == 1
+    assert [event.event_type for event in events].count("recurring.resumed") == 1
+    assert [event.event_type for event in events].count("recurring.cancelled") == 1
+
+
+@pytest.mark.asyncio
+async def test_dispatch_validation_errors_are_clear(app_services):
+    invalid_calls = [
+        ("task.create", {}, "description is required"),
+        (
+            "task.create",
+            {"description": "bad", "scheduled_at": "not-a-date"},
+            "scheduled_at must be a valid ISO-8601 datetime",
+        ),
+        ("task.status", {"job_id": "1"}, "job_id must be an integer"),
+        ("task.list", {"status": "paused"}, "status is invalid"),
+        ("task.list", {"limit": -1}, "limit must be at least 0"),
+        ("task.recurring.create", {"description": "x"}, "schedule_type is required"),
+        (
+            "task.recurring.create",
+            {
+                "description": "x",
+                "schedule_type": "interval",
+                "schedule_expr": "* * * * *",
+                "timezone": "UTC",
+            },
+            "schedule_type is invalid",
+        ),
+        (
+            "task.recurring.cancel",
+            {"recurring_job_id": 1, "cancel_pending_occurrences": "true"},
+            "cancel_pending_occurrences must be a boolean",
+        ),
+    ]
+
+    for tool_name, arguments, message in invalid_calls:
+        with pytest.raises(ValidationError, match=message):
+            await dispatch_tool(app_services, tool_name, arguments)

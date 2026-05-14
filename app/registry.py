@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
+from app.errors import ValidationError
 from app.schemas import (
     DEPENDENCY_CREATE_SCHEMA,
     DEPENDENCY_LIST_SCHEMA,
@@ -33,7 +34,70 @@ async def dispatch_tool(services, name: str, arguments: dict[str, Any]) -> dict[
     spec = TOOLS.get(name)
     if spec is None:
         raise ValueError(f"Unknown tool: {name}")
-    return await spec.handler(services, arguments or {})
+    normalized_arguments = _validate_arguments(spec, arguments)
+    return await spec.handler(services, normalized_arguments)
+
+
+def _validate_arguments(spec: ToolSpec, arguments: dict[str, Any] | None) -> dict[str, Any]:
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        raise ValidationError("arguments must be an object")
+
+    required = spec.input_schema.get("required", [])
+    for field_name in required:
+        if field_name not in arguments:
+            raise ValidationError(f"{field_name} is required")
+
+    properties = spec.input_schema.get("properties", {})
+    for field_name, value in arguments.items():
+        field_schema = properties.get(field_name)
+        if field_schema is None:
+            continue
+        _validate_value(field_name, value, field_schema)
+    return arguments
+
+
+def _validate_value(field_name: str, value: Any, field_schema: dict[str, Any]) -> None:
+    expected_type = field_schema.get("type")
+    if expected_type == "string":
+        if not isinstance(value, str):
+            raise ValidationError(f"{field_name} must be a string")
+    elif expected_type == "integer":
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise ValidationError(f"{field_name} must be an integer")
+    elif expected_type == "boolean":
+        if not isinstance(value, bool):
+            raise ValidationError(f"{field_name} must be a boolean")
+    elif expected_type == "array":
+        if not isinstance(value, list):
+            raise ValidationError(f"{field_name} must be a list")
+        item_schema = field_schema.get("items", {})
+        for item in value:
+            _validate_array_item(field_name, item, item_schema)
+
+    if "enum" in field_schema and value not in field_schema["enum"]:
+        raise ValidationError(f"{field_name} is invalid")
+    if "minimum" in field_schema and isinstance(value, int) and not isinstance(value, bool):
+        if value < field_schema["minimum"]:
+            raise ValidationError(f"{field_name} must be at least {field_schema['minimum']}")
+
+
+def _validate_array_item(field_name: str, item: Any, item_schema: dict[str, Any]) -> None:
+    expected_type = item_schema.get("type")
+    if expected_type == "integer":
+        if not isinstance(item, int) or isinstance(item, bool):
+            raise ValidationError(f"{field_name} entries must be integers")
+    if "minimum" in item_schema and isinstance(item, int) and not isinstance(item, bool):
+        if item < item_schema["minimum"]:
+            raise ValidationError(f"{field_name} entries must be at least {item_schema['minimum']}")
+
+
+def _parse_datetime_argument(field_name: str, value: str):
+    try:
+        return parse_datetime_to_utc(value)
+    except ValueError as exc:
+        raise ValidationError(f"{field_name} must be a valid ISO-8601 datetime") from exc
 
 
 def _task_create_response(job) -> dict[str, Any]:
@@ -61,7 +125,7 @@ def _task_status_response(job) -> dict[str, Any]:
 async def handle_task_create(services, arguments: dict[str, Any]) -> dict[str, Any]:
     job = await services.tasks.create_task(
         description=arguments["description"],
-        scheduled_at=parse_datetime_to_utc(arguments["scheduled_at"]),
+        scheduled_at=_parse_datetime_argument("scheduled_at", arguments["scheduled_at"]),
         idempotency_key=arguments.get("idempotency_key"),
         depends_on=arguments.get("depends_on"),
     )

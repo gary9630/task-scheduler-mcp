@@ -184,6 +184,19 @@ class JobRepository:
             return None
         return _row_to_job(row)
 
+    async def get_job_by_idempotency_key(self, idempotency_key: str, conn=None) -> Job | None:
+        idempotency_key = self._validate_idempotency_key(idempotency_key)
+        if idempotency_key is None:
+            raise ValidationError("idempotency_key is required")
+        executor = conn or self._pool
+        row = await executor.fetchrow(
+            "SELECT * FROM jobs WHERE idempotency_key = $1;",
+            idempotency_key,
+        )
+        if row is None:
+            return None
+        return _row_to_job(row)
+
     async def get_job_for_update(self, job_id: int, conn) -> Job | None:
         row = await conn.fetchrow(
             """
@@ -559,6 +572,29 @@ class DependencyRepository:
             raise ValidationError("dependency cannot reference the same job") from exc
         except asyncpg.ForeignKeyViolationError as exc:
             raise ValidationError("dependency references a missing job") from exc
+        return _row_to_job_dependency(row)
+
+    async def get_dependency(
+        self,
+        parent_job_id: int,
+        child_job_id: int,
+        conn=None,
+    ) -> JobDependency | None:
+        parent_job_id = self._validate_job_id(parent_job_id, "parent_job_id")
+        child_job_id = self._validate_job_id(child_job_id, "child_job_id")
+        executor = conn or self._pool
+        row = await executor.fetchrow(
+            """
+            SELECT *
+            FROM job_dependencies
+            WHERE parent_job_id = $1
+              AND child_job_id = $2;
+            """,
+            parent_job_id,
+            child_job_id,
+        )
+        if row is None:
+            return None
         return _row_to_job_dependency(row)
 
     async def list_for_job(self, job_id: int, conn=None) -> list[JobDependency]:
